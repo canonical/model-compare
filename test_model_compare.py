@@ -1402,6 +1402,11 @@ def test_parse_endpoints_keeps_endpoint_capabilities():
     )[0]
     assert ep["supported_parameters"] == ["tools", "tool_choice", "temperature"]
     assert ep["max_prompt_tokens"] == 524288
+    # Empty strings in supported_parameters invalidate the list (matching site validator).
+    bad_ep = mc.parse_endpoints(
+        {"data": {"endpoints": [_endpoint(supported_parameters=["tools", ""])]}}
+    )[0]
+    assert bad_ep["supported_parameters"] is None
 
 
 def test_baseline_eligible_requires_tools_on_endpoint():
@@ -9291,6 +9296,255 @@ def test_resolve_quality_unlabeled_keeps_unsupported_depth_records():
     assert [record["effort"] for record in cand["reasoning_depths"]] == ["low"]
 
 
+@pytest.mark.parametrize(
+    "reasoning,quality,effort,expected",
+    [
+        # 1. known measured
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["max", "high"],
+                "mandatory": False,
+            },
+            50.0,
+            "high",
+            {
+                "preferred_effort": "high",
+                "effort_basis": "measured",
+                "highest_supported": "max",
+            },
+        ),
+        # 2. promoted explicit list
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["max", "high", "low"],
+                "mandatory": False,
+            },
+            27.8,
+            None,
+            {
+                "preferred_effort": "max",
+                "effort_basis": "unlabeled",
+                "highest_supported": "max",
+            },
+        ),
+        # 3. promoted expanded all
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": list(mc.REASONING_GATEWAY_EFFORTS),
+            },
+            27.8,
+            None,
+            {
+                "preferred_effort": "max",
+                "effort_basis": "unlabeled",
+                "highest_supported": "max",
+            },
+        ),
+        # 4. promoted only-none -> no pin
+        (
+            {"is_reasoning": True, "supported_efforts": ["none"], "mandatory": False},
+            27.8,
+            None,
+            {
+                "preferred_effort": None,
+                "effort_basis": None,
+                "highest_supported": "none",
+            },
+        ),
+        # 5. no quality -> no pin
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["max", "high"],
+                "default_effort": "high",
+            },
+            None,
+            None,
+            {
+                "preferred_effort": None,
+                "effort_basis": None,
+                "highest_supported": "max",
+            },
+        ),
+        # 6. non-reasoning even with quality_effort="none"
+        (
+            {"is_reasoning": False, "supported_efforts": []},
+            55.0,
+            "none",
+            {"preferred_effort": None, "effort_basis": None, "highest_supported": None},
+        ),
+        # 7. single-state measured "reasoning"
+        (
+            {"is_reasoning": True, "supported_efforts": []},
+            44.0,
+            "reasoning",
+            {"preferred_effort": None, "effort_basis": None, "highest_supported": None},
+        ),
+        # 8. token-budget promoted unlabeled
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": [],
+                "supports_max_tokens": True,
+            },
+            40.0,
+            None,
+            {"preferred_effort": None, "effort_basis": None, "highest_supported": None},
+        ),
+        # 9a. mandatory with none measured -> no pin
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["high", "none"],
+                "mandatory": True,
+            },
+            40.0,
+            "none",
+            {
+                "preferred_effort": None,
+                "effort_basis": None,
+                "highest_supported": "high",
+            },
+        ),
+        # 9b. mandatory with unlabeled -> highest non-none
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["high", "none"],
+                "mandatory": True,
+            },
+            40.0,
+            None,
+            {
+                "preferred_effort": "high",
+                "effort_basis": "unlabeled",
+                "highest_supported": "high",
+            },
+        ),
+        # 10. unselectable default none + promoted unlabeled
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["high", "low"],
+                "default_enabled": False,
+                "default_effort": "none",
+            },
+            27.8,
+            None,
+            {
+                "preferred_effort": "high",
+                "effort_basis": "unlabeled",
+                "highest_supported": "high",
+            },
+        ),
+        # 11. single-state toggle measured at none
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": [],
+                "default_enabled": False,
+                "mandatory": False,
+            },
+            35.0,
+            "none",
+            {
+                "preferred_effort": "none",
+                "effort_basis": "measured",
+                "highest_supported": None,
+            },
+        ),
+        # 12. measured effort outside non-empty supported_efforts -> no pin
+        (
+            {
+                "is_reasoning": True,
+                "supported_efforts": ["high", "low"],
+                "mandatory": False,
+            },
+            55.0,
+            "max",
+            {
+                "preferred_effort": None,
+                "effort_basis": None,
+                "highest_supported": "high",
+            },
+        ),
+        # 13. unknown reasoning (no metadata) -> fail closed
+        (
+            None,
+            40.0,
+            "high",
+            {"preferred_effort": None, "effort_basis": None, "highest_supported": None},
+        ),
+        # 14. missing is_reasoning but usable metadata -> classified by metadata
+        (
+            {
+                "supported_efforts": ["high", "low"],
+                "default_effort": "high",
+                "mandatory": False,
+            },
+            40.0,
+            None,
+            {
+                "preferred_effort": "high",
+                "effort_basis": "unlabeled",
+                "highest_supported": "high",
+            },
+        ),
+    ],
+)
+def test_compute_preferred_effort_matrix(reasoning, quality, effort, expected):
+    assert mc.compute_preferred_effort(reasoning, quality, effort) == expected
+
+
+def test_compute_preferred_effort_unlabeled_only_none_yields_no_pin():
+    out = mc.compute_preferred_effort(
+        {"is_reasoning": True, "supported_efforts": ["none"], "mandatory": False},
+        27.8,
+        None,
+    )
+    assert out == {
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": "none",
+    }
+
+
+def test_compute_preferred_effort_mandatory_excludes_none():
+    reasoning = {"is_reasoning": True, "supported_efforts": ["none"], "mandatory": True}
+    assert mc.compute_preferred_effort(reasoning, 40.0, "none") == {
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
+    }
+    assert mc.compute_preferred_effort(reasoning, 40.0, None) == {
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
+    }
+
+
+def test_compute_preferred_effort_empty_supported_rejects_non_none_measured():
+    reasoning = {
+        "is_reasoning": True,
+        "supported_efforts": [],
+        "supports_max_tokens": True,
+        "mandatory": False,
+    }
+    assert mc.compute_preferred_effort(reasoning, 50.0, "high") == {
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
+    }
+    assert mc.compute_preferred_effort(reasoning, 50.0, "none") == {
+        "preferred_effort": "none",
+        "effort_basis": "measured",
+        "highest_supported": None,
+    }
+
+
 def test_resolve_quality_single_state_reasoning_uses_reasoning_row():
     cand = {
         "id": "acme/model-a",
@@ -10161,6 +10415,13 @@ def test_build_schedules_unlabeled_lookup_promotes_default_only():
     lookup = mc.build_aa_unlabeled_lookup(
         [{"id": "1", "name": "Sched", "slug": "sched", "index": 33.0, "as_of": "t1"}]
     )
+    reasoning_by_id = {
+        "acme/sched": {
+            "is_reasoning": True,
+            "default_effort": "high",
+            "supported_efforts": ["max", "high"],
+        }
+    }
     default = mc.build_schedules(
         [model],
         make_args(),
@@ -10169,6 +10430,7 @@ def test_build_schedules_unlabeled_lookup_promotes_default_only():
         {},
         depth_lookup={},
         unlabeled_lookup=lookup,
+        reasoning_by_id=reasoning_by_id,
     )
     explicit = mc.build_schedules(
         [model],
@@ -10178,11 +10440,98 @@ def test_build_schedules_unlabeled_lookup_promotes_default_only():
         {},
         depth_lookup={},
         unlabeled_lookup=lookup,
+        reasoning_by_id=reasoning_by_id,
         requested_effort="max",
     )
     assert default[0]["quality"] == 33.0
     assert default[0]["quality_effort"] is None
+    assert default[0]["preferred_effort"] == "max"
+    assert default[0]["effort_basis"] == "unlabeled"
+    assert default[0]["highest_supported"] == "max"
     assert explicit[0]["quality"] is None
+    assert explicit[0]["preferred_effort"] is None
+    assert explicit[0]["effort_basis"] is None
+    assert explicit[0]["highest_supported"] == "max"
+
+
+def test_build_schedules_explicit_effort_checks_support_and_tier3_match():
+    model = make_model(
+        id="acme/sched", pricing=deepseek_pricing(), context_length=500000
+    )
+    # 1. Unsupported requested effort yields quality=None and does not borrow OR trio or Tier 3.
+    entries = mc.build_schedules(
+        [model],
+        make_args(),
+        {},
+        {"acme/sched": {"intelligence_index": 50.0, "as_of": "20261001"}},
+        {},
+        catalog_quality={
+            "acme/sched": {"index": 48.0, "as_of": "t1", "effort": "high"}
+        },
+        depth_lookup={
+            "sched": {"low": {"effort": "low", "index": 40.0, "as_of": "t1"}}
+        },
+        reasoning_by_id={
+            "acme/sched": {
+                "is_reasoning": True,
+                "default_effort": "high",
+                "supported_efforts": ["high"],
+            }
+        },
+        requested_effort="low",
+    )
+    assert entries[0]["quality"] is None
+    # 2. Supported requested effort "low" must NOT borrow Tier 3's "high" record.
+    entries2 = mc.build_schedules(
+        [model],
+        make_args(),
+        {},
+        {},
+        {},
+        catalog_quality={
+            "acme/sched": {"index": 48.0, "as_of": "t1", "effort": "high"}
+        },
+        depth_lookup={},
+        reasoning_by_id={
+            "acme/sched": {
+                "is_reasoning": True,
+                "default_effort": "high",
+                "supported_efforts": ["high", "low"],
+            }
+        },
+        requested_effort="low",
+    )
+    assert entries2[0]["quality"] is None
+
+
+def test_build_schedules_default_tier3_checks_live_effort_support():
+    model = make_model(
+        id="acme/sched", pricing=deepseek_pricing(), context_length=500000
+    )
+    # Default run must not reuse Tier 3's "high" record when live OpenRouter
+    # metadata no longer supports "high".
+    entries = mc.build_schedules(
+        [model],
+        make_args(),
+        {},
+        {},
+        {},
+        catalog_quality={
+            "acme/sched": {"index": 48.0, "as_of": "t1", "effort": "high"}
+        },
+        depth_lookup={},
+        reasoning_by_id={
+            "acme/sched": {
+                "is_reasoning": True,
+                "default_effort": "medium",
+                "supported_efforts": ["medium"],
+            }
+        },
+        requested_effort="default",
+    )
+    assert entries[0]["quality"] is None
+    assert entries[0]["quality_effort"] is None
+    assert entries[0]["preferred_effort"] is None
 
 
 def test_build_schedules_unlabeled_out_of_range_does_not_promote():
@@ -10196,9 +10545,7 @@ def test_build_schedules_unlabeled_out_of_range_does_not_promote():
         {},
         {},
         depth_lookup={},
-        unlabeled_lookup={
-            "sched": {"index": 150.0, "source": "aa", "as_of": "t1"}
-        },
+        unlabeled_lookup={"sched": {"index": 150.0, "source": "aa", "as_of": "t1"}},
     )
     assert entries[0]["quality"] is None
 
@@ -10327,6 +10674,12 @@ def test_print_json_carries_depth_fields(capsys):
     row = json.loads(capsys.readouterr().out)[0]
     assert row["quality_effort"] == "high"
     assert row["default_effort"] == "high"
+    assert row["preferred_effort"] == "high"
+    assert row["effort_basis"] == "measured"
+    assert row["highest_supported"] == "max"
+    assert row["reasoning"]["preferred_effort"] == "high"
+    assert row["reasoning"]["effort_basis"] == "measured"
+    assert row["reasoning"]["highest_supported"] == "max"
     assert row["reasoning"]["depths"][0]["effort"] == "max"
     # BUG-01: the internal flag never leaks into the published block.
     assert "is_reasoning" not in row["reasoning"]
@@ -12135,6 +12488,9 @@ def test_build_catalog_enriches_filtered_with_aa_and_unlabeled_sparsely():
     assert unl["quality_match"] == "aa"
     assert unl["quality_effort"] is None
     assert unl["quality_as_of"] == "t-aa"
+    assert unl["reasoning"]["preferred_effort"] == "max"
+    assert unl["reasoning"]["effort_basis"] == "unlabeled"
+    assert unl["reasoning"]["highest_supported"] == "max"
     assert unl["reasoning"]["aa_unlabeled"] == {
         "index": 27.8,
         "cost_per_task_usd": 0.58,
@@ -12340,7 +12696,10 @@ def test_build_catalog_counts_promoted_rows_but_not_depth_rows():
         {"acme/cand": "aa"},
     )
     aa = doc["sources"]["aa"]
-    assert aa["matched_default"] == aa["matched_aa"] + aa["matched_catalog"] + aa["matched_openrouter"]
+    assert (
+        aa["matched_default"]
+        == aa["matched_aa"] + aa["matched_catalog"] + aa["matched_openrouter"]
+    )
     assert aa["matched_default"] == 1
     assert aa["depth_rows"] == 0
 
@@ -12394,8 +12753,364 @@ def test_build_catalog_promotes_unlabeled_quality():
     assert entry["quality_as_of"] == "t1"
     assert entry["quality_drift"] is None
     assert entry["quality_effort"] is None
+    assert entry["reasoning"]["preferred_effort"] == "high"
+    assert entry["reasoning"]["effort_basis"] == "unlabeled"
+    assert entry["reasoning"]["highest_supported"] == "high"
     assert entry["reasoning"]["aa_unlabeled"]["index"] == 27.8
     bsd.validate_catalog(doc)  # must not raise
+
+
+def test_cross_surface_preferred_effort_parity(monkeypatch, capsys):
+    """Spec §10.1: one synthetic run produces identical preferred_effort,
+    effort_basis, and highest_supported across catalog (models + filtered),
+    --json, data.json (priorities, nonzdr, schedules), --depths,
+    litellm_steering.json, and web app.js.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    import build_litellm_artifacts as bla
+
+    # 10 shapes from Spec §10.1 (some ranked, some filtered, some with schedules)
+    models = [
+        # 1. known measured (high)
+        make_model(
+            id="acme/known-high",
+            name="Acme: Known High",
+            reasoning={"default_effort": "high", "supported_efforts": ["max", "high"]},
+        ),
+        # 2. promoted explicit list ["max", "high", "low"]
+        make_model(
+            id="acme/unl-list",
+            name="Acme: Unl List",
+            reasoning={
+                "default_effort": "high",
+                "supported_efforts": ["max", "high", "low"],
+            },
+            pricing=deepseek_pricing(),  # also exercises schedules
+        ),
+        # 3. promoted null/all list
+        make_model(
+            id="acme/unl-all",
+            name="Acme: Unl All",
+            reasoning={"default_effort": "medium", "supported_efforts": None},
+        ),
+        # 4. promoted only-none list
+        make_model(
+            id="acme/unl-only-none",
+            name="Acme: Unl Only None",
+            reasoning={
+                "default_effort": "none",
+                "supported_efforts": ["none"],
+                "mandatory": False,
+            },
+        ),
+        # 5. no quality
+        make_model(
+            id="acme/no-qual",
+            name="Acme: No Qual",
+            reasoning={"default_effort": "high", "supported_efforts": ["max", "high"]},
+        ),
+        # 6. non-reasoning
+        make_model(
+            id="acme/non-reason",
+            name="Acme: Non Reason",
+            reasoning=None,
+        ),
+        # 7. single-state reasoning measured at "reasoning"
+        make_model(
+            id="acme/single-state",
+            name="Acme: Single State",
+            reasoning={"default_effort": "reasoning", "supported_efforts": []},
+        ),
+        # 8. token-budget promoted unlabeled
+        make_model(
+            id="acme/token-budget",
+            name="Acme: Token Budget",
+            reasoning={
+                "default_effort": "reasoning",
+                "supported_efforts": [],
+                "supports_max_tokens": True,
+            },
+        ),
+        # 9. mandatory reasoning with none in list (unlabeled)
+        make_model(
+            id="acme/mandatory-none",
+            name="Acme: Mandatory None",
+            reasoning={
+                "default_effort": "high",
+                "supported_efforts": ["high", "none"],
+                "mandatory": True,
+            },
+        ),
+        # 10. unselectable default_effort="none" with default_enabled=False (filtered, still enriched)
+        make_model(
+            id="acme/filtered-unselectable",
+            name="Acme: Filtered Unselectable",
+            context_length=100,  # drops on context -> filtered[]
+            reasoning={
+                "default_effort": "none",
+                "supported_efforts": ["high", "low"],
+                "default_enabled": False,
+            },
+        ),
+    ]
+    aa_entries = [
+        {
+            "id": "1",
+            "name": "Known High (High)",
+            "slug": "known-high-high",
+            "creator": "Acme",
+            "index": 55.0,
+            "cost_per_task": 1.0,
+            "as_of": "t1",
+        },
+        {
+            "id": "2",
+            "name": "Unl List",
+            "slug": "unl-list",
+            "creator": "Acme",
+            "index": 27.8,
+            "cost_per_task": 0.5,
+            "as_of": "t1",
+        },
+        {
+            "id": "3",
+            "name": "Unl All",
+            "slug": "unl-all",
+            "creator": "Acme",
+            "index": 28.0,
+            "cost_per_task": 0.5,
+            "as_of": "t1",
+        },
+        {
+            "id": "4",
+            "name": "Unl Only None",
+            "slug": "unl-only-none",
+            "creator": "Acme",
+            "index": 29.0,
+            "cost_per_task": 0.5,
+            "as_of": "t1",
+        },
+        {
+            "id": "7",
+            "name": "Single State (Reasoning)",
+            "slug": "single-state",
+            "creator": "Acme",
+            "index": 44.0,
+            "cost_per_task": 1.0,
+            "as_of": "t1",
+        },
+        {
+            "id": "8",
+            "name": "Token Budget",
+            "slug": "token-budget",
+            "creator": "Acme",
+            "index": 40.0,
+            "cost_per_task": 1.0,
+            "as_of": "t1",
+        },
+        {
+            "id": "9",
+            "name": "Mandatory None",
+            "slug": "mandatory-none",
+            "creator": "Acme",
+            "index": 35.0,
+            "cost_per_task": 1.0,
+            "as_of": "t1",
+        },
+        {
+            "id": "10",
+            "name": "Filtered Unselectable",
+            "slug": "filtered-unselectable",
+            "creator": "Acme",
+            "index": 31.0,
+            "cost_per_task": 1.0,
+            "as_of": "t1",
+        },
+    ]
+    or_bench = {"acme/non-reason": {"intelligence_index": 50.0, "as_of": "20261017"}}
+    expected = {
+        "acme/known-high": ("high", "measured", "max"),
+        "acme/unl-list": ("max", "unlabeled", "max"),
+        "acme/unl-all": ("max", "unlabeled", "max"),
+        "acme/unl-only-none": (None, None, "none"),
+        "acme/no-qual": (None, None, "max"),
+        "acme/non-reason": (None, None, None),
+        "acme/single-state": (None, None, None),
+        "acme/token-budget": (None, None, None),
+        "acme/mandatory-none": ("high", "unlabeled", "high"),
+        "acme/filtered-unselectable": ("high", "unlabeled", "high"),
+    }
+
+    frontend = [
+        {"slug": "acme/non-reason", "supports_reasoning": False, "reasoning_config": {}}
+    ]
+    parsed_ep = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        context_length=2_000_000,
+                        max_prompt_tokens=2_000_000,
+                        pricing={"prompt": "0.00001", "completion": "0.00002"},
+                    )
+                ]
+            }
+        }
+    )
+
+    # 1. --catalog
+    _stub_quality_run(
+        monkeypatch,
+        models,
+        aa_entries=aa_entries,
+        or_bench=or_bench,
+        catalog_raises=True,
+        frontend_models=frontend,
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: parsed_ep)
+    assert mc.run(make_args(aa_api_key="k", catalog=True), models, False) == 0
+    catalog = json.loads(capsys.readouterr().out)
+    bsd.validate_catalog(catalog)
+
+    cat_by_id = {e["id"]: e for e in catalog["models"]}
+    filt_by_id = {e["id"]: e for e in catalog["filtered"]}
+    for mid, exp in expected.items():
+        entry = cat_by_id.get(mid) or filt_by_id[mid]
+        r = entry["reasoning"]
+        assert (
+            r["preferred_effort"],
+            r["effort_basis"],
+            r["highest_supported"],
+        ) == exp, mid
+
+    # 2. --json (rows)
+    _stub_quality_run(
+        monkeypatch,
+        models,
+        aa_entries=aa_entries,
+        or_bench=or_bench,
+        catalog_raises=True,
+        frontend_models=frontend,
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: parsed_ep)
+    assert mc.run(make_args(aa_api_key="k", json=True, top=20), models, False) == 0
+    json_rows = json.loads(capsys.readouterr().out)
+    json_by_id = {r["model"]: r for r in json_rows}
+    for mid, r in json_by_id.items():
+        assert (
+            r["preferred_effort"],
+            r["effort_basis"],
+            r["highest_supported"],
+        ) == expected[mid], mid
+        assert (
+            r["reasoning"]["preferred_effort"],
+            r["reasoning"]["effort_basis"],
+            r["reasoning"]["highest_supported"],
+        ) == expected[mid], mid
+
+    # 3. data.json (priorities, priorities_nonzdr, schedules)
+    data = bsd.build_data(
+        f"openrouter/{catalog['rankings']['balanced'][0]}",
+        {p: json_rows for p in ("balanced", "price", "quality")},
+        catalog=catalog,
+        nonzdr_priorities={p: json_rows for p in ("balanced", "price", "quality")},
+        nonzdr_catalog=catalog,
+    )
+    for row in data["priorities"]["balanced"] + data["priorities_nonzdr"]["balanced"]:
+        assert (
+            row["preferred_effort"],
+            row["effort_basis"],
+            row["highest_supported"],
+        ) == expected[row["model"]]
+    sched = next(s for s in data["schedules"] if s["model"] == "acme/unl-list")
+    assert (
+        sched["preferred_effort"],
+        sched["effort_basis"],
+        sched["highest_supported"],
+    ) == expected["acme/unl-list"]
+
+    # 4. litellm_steering.json
+    card, _ = bla.build_rate_card(catalog)
+    raw_card = bla.serialize_readable(card)
+    steering = bla.build_steering(catalog, raw_card, "deadbee", [])
+    for mid in cat_by_id:
+        sr = steering[f"openrouter/{mid}"]["reasoning"]
+        pref = sr["preferred"]["effort"] if sr["preferred"] else None
+        assert (pref, sr["effort_basis"], sr["highest_supported"]) == expected[mid], mid
+
+    # 5. CLI --depths (marks recommended row with →)
+    _stub_quality_run(
+        monkeypatch,
+        models,
+        aa_entries=aa_entries,
+        or_bench=or_bench,
+        catalog_raises=True,
+        frontend_models=frontend,
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: parsed_ep)
+    assert mc.run(make_args(aa_api_key="k", depths=True, top=20), models, False) == 0
+    depths_out = capsys.readouterr().out
+    depths_section = "\n" + depths_out.split("Depth details\n", 1)[1]
+    blocks = depths_section.split("\n#")[1:]
+    for mid, (pref, _basis, _hi) in expected.items():
+        if mid not in cat_by_id:
+            continue
+        blk = next(b for b in blocks if mid in b.splitlines()[0]).split("\n\n")[0]
+        if pref is not None:
+            assert f"{pref} →" in blk or f"{pref}* →" in blk, (mid, pref, blk)
+        else:
+            assert "→" not in blk, (mid, blk)
+
+    # 6. Web app.js (depthRows recommended + qualityTooltip via Node)
+    if shutil.which("node"):
+        web_dir = Path(__file__).resolve().parent / "web"
+        program = "\n".join(
+            [
+                (web_dir / "js_stubs.js").read_text(),
+                (web_dir / "site" / "app.js").read_text(),
+                f"var __rows = {json.dumps(data['priorities']['balanced'])};",
+                f"var __cats = {json.dumps(catalog['models'])};",
+                """
+                var __out = __cats.map(function (c) {
+                  var r = __rows.find(function (x) { return x.model === c.id; });
+                  var joined = Object.assign({}, r, { reasoning: c.reasoning });
+                  var dr = depthRows({
+                    quality: c.quality,
+                    quality_effort: c.quality_effort,
+                    default_effort: c.reasoning.default_effort,
+                    supported_efforts: c.reasoning.supported_efforts,
+                    preferred_effort: c.reasoning.preferred_effort,
+                    effort_basis: c.reasoning.effort_basis,
+                    reasoning: c.reasoning
+                  });
+                  var rec = dr.filter(function (x) { return x.recommended; }).map(function (x) { return x.effort; });
+                  return { id: c.id, rec: rec, tip: qualityTooltip(joined) };
+                });
+                console.log(JSON.stringify(__out));
+                """,
+            ]
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(program)
+            js_path = fh.name
+        try:
+            proc = subprocess.run(
+                ["node", js_path], capture_output=True, text=True, check=True
+            )
+        finally:
+            Path(js_path).unlink(missing_ok=True)
+        web_res = {item["id"]: item for item in json.loads(proc.stdout)}
+        for mid in cat_by_id:
+            pref, basis, _hi = expected[mid]
+            assert web_res[mid]["rec"] == ([pref] if pref else []), mid
+            if basis == "unlabeled":
+                assert f"recommended target: {pref} (assumed)" in web_res[mid]["tip"], (
+                    mid
+                )
+            elif basis == "measured":
+                assert f"measured at {pref}" in web_res[mid]["tip"], mid
 
 
 def inverting_pool():
@@ -15510,7 +16225,75 @@ def test_depth_detail_unknown_only_without_supported_efforts(capsys):
     )
 
 
-def test_run_unlabeled_aa_promotes_json_quality_and_renders_unknown(monkeypatch, capsys):
+def test_depth_detail_legend_arrow_cyan_and_cand_supported_efforts_fallback(capsys):
+    cand = _cand("acme/cand-efforts", 1.0)
+    cand["quality"] = 27.8
+    cand["quality_record"] = {
+        "index": 27.8,
+        "source": "aa",
+        "as_of": "t1",
+        "effort": None,
+    }
+    cand["supported_efforts"] = ["max", "high"]
+    cand["reasoning"] = {"is_reasoning": True, "default_effort": "high"}
+    cand["reasoning_depths"] = []
+    mc.print_depth_detail([cand], style=mc.Style(True))
+    out = capsys.readouterr().out
+    assert f"{mc.SGR_CYAN}→{mc.SGR_RESET}" in out
+    # Legend row itself renders cyan → (not bold →).
+    legend_line = next(
+        line for line in out.splitlines() if "recommended target" in line
+    )
+    assert f"{mc.SGR_CYAN}→{mc.SGR_RESET}" in legend_line
+    assert "#max" in out
+    assert "#high" in out
+
+
+def test_depth_detail_marks_preferred_effort_arrow_and_renders_supported_only(capsys):
+    cand = _cand("z-ai/glm-5.3-flash", 1.0)
+    cand["quality"] = 27.8
+    cand["quality_record"] = {
+        "index": 27.8,
+        "source": "aa",
+        "as_of": "t1",
+        "effort": None,
+    }
+    cand["quality_unlabeled"] = {
+        "index": 27.8,
+        "cost_per_task_usd": 0.58,
+        "source": "aa",
+        "as_of": "t1",
+    }
+    cand["reasoning"] = {
+        "is_reasoning": True,
+        "default_effort": "high",
+        "supported_efforts": ["max", "high"],
+    }
+    cand["reasoning_depths"] = []
+
+    noq = _cand("acme/no-qual", 1.0)
+    noq["quality"] = None
+    noq["reasoning"] = {
+        "is_reasoning": True,
+        "default_effort": "high",
+        "supported_efforts": ["high", "low"],
+    }
+    noq["reasoning_depths"] = []
+
+    mc.print_depth_detail([cand, noq])
+    out = capsys.readouterr().out
+    assert "max →" in out
+    assert "high*" in out
+    assert "recommended target for the scored quality" in out
+    noq_block = out.split("#2 acme/no-qual")[1].split("\n\n")[0]
+    assert "no AA depth data" not in noq_block
+    assert "#high" in noq_block
+    assert "→" not in noq_block
+
+
+def test_run_unlabeled_aa_promotes_json_quality_and_renders_unknown(
+    monkeypatch, capsys
+):
     models = [
         make_model(
             id="z-ai/glm-5.3-flash",
@@ -15956,6 +16739,13 @@ def test_print_deals_marks_unknown_effort(capsys):
     assert "27.8 · unknown" in capsys.readouterr().out
 
 
+def test_print_deals_known_effort_label(capsys):
+    mc.print_deals([_deal_row(quality=38.9, quality_effort="high")], bare=False)
+    out = capsys.readouterr().out
+    assert "38.9 · high" in out
+    assert "QUAL" in out
+
+
 def test_deals_legend_expands_markers_instead_of_leaking(monkeypatch, capsys):
     # The inline markers are the one rule set for every legend, deals
     # included: markup must expand, never leak, and the label column is
@@ -16066,9 +16856,7 @@ def test_require_quality_keeps_promoted_unlabeled_model_by_default(monkeypatch, 
     _stub_quality_run(monkeypatch, models, aa_entries=aa_entries, catalog_raises=True)
     assert (
         mc.run(
-            make_args(
-                aa_api_key="k", require_quality=True, reasoning_effort="max"
-            ),
+            make_args(aa_api_key="k", require_quality=True, reasoning_effort="max"),
             models,
             False,
         )

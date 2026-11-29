@@ -527,7 +527,7 @@ def parse_endpoints(payload) -> list[dict]:
             context_length = None
         params = entry.get("supported_parameters")
         if not isinstance(params, list) or not all(
-            isinstance(param, str) for param in params
+            isinstance(param, str) and param for param in params
         ):
             params = None
         endpoints.append(
@@ -4656,6 +4656,111 @@ def supports_effort(reasoning: dict | None, effort: str) -> bool:
     return False
 
 
+_REASONING_GATEWAY_SET = frozenset(REASONING_GATEWAY_EFFORTS)
+
+
+def _has_usable_reasoning_meta(reasoning: dict) -> bool:
+    raw_supported = reasoning.get("supported_efforts")
+    has_supported = isinstance(raw_supported, (list, tuple)) and any(
+        isinstance(e, str) and e for e in raw_supported
+    )
+    default_effort = reasoning.get("default_effort")
+    return bool(
+        reasoning.get("is_reasoning") is not None
+        or has_supported
+        or reasoning.get("mandatory") is True
+        or reasoning.get("supports_max_tokens") is True
+        or reasoning.get("default_enabled") is not None
+        or (
+            isinstance(default_effort, str)
+            and default_effort
+            and default_effort != "none"
+        )
+    )
+
+
+def compute_preferred_effort(
+    reasoning: dict | None, quality, quality_effort: str | None
+) -> dict:
+    """Canonical (preferred_effort, effort_basis, highest_supported) for a model.
+
+    Computed once in the producer so catalog.json, data.json, CLI, web,
+    litellm_steering.json and the OpenCode plugin expose identical values:
+      - Non-reasoning (is_reasoning is False) or unknown (is_reasoning is None
+        with no usable reasoning metadata): all three fields are None.
+      - selectable_gateway: supported_efforts entries in REASONING_GATEWAY_EFFORTS,
+        excluding "none" when mandatory is True, ordered deepest-first.
+      - highest_supported: first entry of selectable_gateway, or None.
+      - quality is None (no quality / explicit run miss): preferred is None,
+        basis is None (default_effort stays separate, never a preferred fallback).
+      - quality is non-null with a measured gateway quality_effort: that effort
+        with basis "measured", unless mandatory forbids "none" or a non-empty
+        supported_efforts excludes it; single-state toggles measured at "none"
+        keep "none" / "measured". Non-gateway sentinels ("reasoning") yield None.
+      - quality is non-null with quality_effort None/empty (promoted unlabeled):
+        highest non-"none" entry of selectable_gateway with basis "unlabeled",
+        or (None, None) when only "none" / empty.
+    """
+    none_result = {
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
+    }
+    if not isinstance(reasoning, dict):
+        return dict(none_result)
+    is_reasoning = reasoning.get("is_reasoning")
+    if is_reasoning is False:
+        return dict(none_result)
+
+    raw_supported = reasoning.get("supported_efforts")
+    supported = (
+        [e for e in raw_supported if isinstance(e, str) and e]
+        if isinstance(raw_supported, (list, tuple))
+        else []
+    )
+    mandatory = reasoning.get("mandatory") is True
+    default_effort = reasoning.get("default_effort")
+    default_enabled = reasoning.get("default_enabled")
+    supports_max_tokens = reasoning.get("supports_max_tokens") is True
+
+    if is_reasoning is None and not _has_usable_reasoning_meta(reasoning):
+        return dict(none_result)
+
+    supported_set = {e for e in supported if e in _REASONING_GATEWAY_SET}
+    selectable_gateway = [
+        e
+        for e in REASONING_GATEWAY_EFFORTS
+        if e in supported_set and not (mandatory and e == "none")
+    ]
+    highest_supported = selectable_gateway[0] if selectable_gateway else None
+
+    preferred_effort = None
+    effort_basis = None
+    if quality is not None:
+        if isinstance(quality_effort, str) and quality_effort:
+            if quality_effort in _REASONING_GATEWAY_SET:
+                if mandatory and quality_effort == "none":
+                    pass
+                elif supported:
+                    if quality_effort in selectable_gateway:
+                        preferred_effort = quality_effort
+                        effort_basis = "measured"
+                elif quality_effort == "none":
+                    preferred_effort = "none"
+                    effort_basis = "measured"
+        else:
+            non_none = [e for e in selectable_gateway if e != "none"]
+            if non_none:
+                preferred_effort = non_none[0]
+                effort_basis = "unlabeled"
+
+    return {
+        "preferred_effort": preferred_effort,
+        "effort_basis": effort_basis,
+        "highest_supported": highest_supported,
+    }
+
+
 def build_reasoning_metadata(
     models: list[dict], frontend_models: list[dict] | None = None
 ) -> dict[str, dict]:
@@ -5215,14 +5320,14 @@ def build_schedules(
         quality_source = None
         quality_as_of = None
         quality_effort = None
+        reasoning = (reasoning_by_id or {}).get(model_id)
+        if not isinstance(reasoning, dict):
+            reasoning = None
         schedule_entry = (schedule_entries or {}).get(model_id)
         if (
             isinstance(schedule_entry, dict)
             and schedule_entry.get("quality") is not None
-            and (
-                schedule_entry.get("quality_effort")
-                or requested_effort == "default"
-            )
+            and (schedule_entry.get("quality_effort") or requested_effort == "default")
         ):
             # Unkeyed source of truth: recorded provenance verbatim. A null
             # quality_effort is a promoted unlabeled measurement and is
@@ -5232,10 +5337,12 @@ def build_schedules(
             quality_as_of = schedule_entry.get("quality_as_of")
             quality_effort = schedule_entry.get("quality_effort") or None
         elif depth_mode:
-            reasoning = (reasoning_by_id or {}).get(model_id)
-            if not isinstance(reasoning, dict):
-                reasoning = None
             default_effort = (reasoning or {}).get("default_effort")
+            effort_allowed = (
+                requested_effort == "default"
+                or supports_effort(reasoning, requested_effort)
+                or requested_effort == default_effort
+            )
             effort = (
                 requested_effort if requested_effort != "default" else default_effort
             )
@@ -5244,24 +5351,25 @@ def build_schedules(
                 "reasoning": reasoning,
             }
             # Tier 1: AA depth lookup (keyed runs).
-            group = _depth_group(model, depth_lookup) if depth_lookup else None
-            selected_effort = (
-                effort
-                if requested_effort != "default"
-                else select_default_depth(candidate, group)
-            )
-            record = (
-                group.get(selected_effort)
-                if group is not None and selected_effort
-                else None
-            )
-            if isinstance(record, dict):
-                quality = record.get("index")
-                quality_source = "aa"
-                quality_as_of = record.get("as_of")
-                quality_effort = record.get("effort") or selected_effort
+            if effort_allowed:
+                group = _depth_group(model, depth_lookup) if depth_lookup else None
+                selected_effort = (
+                    effort
+                    if requested_effort != "default"
+                    else select_default_depth(candidate, group)
+                )
+                record = (
+                    group.get(selected_effort)
+                    if group is not None and selected_effort
+                    else None
+                )
+                if isinstance(record, dict):
+                    quality = record.get("index")
+                    quality_source = "aa"
+                    quality_as_of = record.get("as_of")
+                    quality_effort = record.get("effort") or selected_effort
             # Tier 2: catalog depth map, consulted only when AA has no record.
-            if quality is None and catalog_depths is not None:
+            if quality is None and effort_allowed and catalog_depths is not None:
                 catalog_entry = catalog_depths.get(model_id)
                 if isinstance(catalog_entry, dict):
                     group = catalog_entry.get("depths")
@@ -5278,18 +5386,40 @@ def build_schedules(
                             quality_as_of = record.get("as_of")
                             quality_effort = record.get("effort") or selected_effort
             # Tier 3: catalog main-quality map (unkeyed runs). A record with
-            # no quality_effort is handled by tier 5, never guessed here.
-            if quality is None and catalog_quality is not None:
+            # no quality_effort is handled by tier 5, never guessed here; an
+            # explicit run never borrows a different effort; on a default run,
+            # the recorded effort must still be supported by live reasoning.
+            if quality is None and effort_allowed and catalog_quality is not None:
                 catalog_record = catalog_quality.get(model_id)
-                if isinstance(catalog_record, dict) and catalog_record.get("effort"):
+                record_effort = (
+                    catalog_record.get("effort")
+                    if isinstance(catalog_record, dict)
+                    else None
+                )
+                default_record_allowed = (
+                    reasoning is None
+                    or not _has_usable_reasoning_meta(reasoning)
+                    or reasoning.get("supported_efforts") is None
+                    or supports_effort(reasoning, record_effort)
+                    or record_effort == default_effort
+                )
+                if (
+                    isinstance(catalog_record, dict)
+                    and record_effort
+                    and (
+                        (requested_effort == "default" and default_record_allowed)
+                        or record_effort == requested_effort
+                    )
+                ):
                     quality = catalog_record.get("index")
                     quality_source = "catalog"
                     quality_as_of = catalog_record.get("as_of")
-                    quality_effort = catalog_record.get("effort")
+                    quality_effort = record_effort
             # Tier 4: OR trio is eligible only for known non-reasoning models
             # when this run requests default (effective none) or explicit none.
             if (
                 quality is None
+                and effort_allowed
                 and reasoning is not None
                 and reasoning.get("is_reasoning") is False
                 and (
@@ -5310,9 +5440,7 @@ def build_schedules(
                 reference = None
                 from_lookup = False
                 if unlabeled_lookup:
-                    found, candidate_reference = _lookup_group(
-                        model, unlabeled_lookup
-                    )
+                    found, candidate_reference = _lookup_group(model, unlabeled_lookup)
                     if found:
                         from_lookup = True
                         reference = (
@@ -5361,6 +5489,7 @@ def build_schedules(
                     quality_source = None
                     quality_as_of = None
         name = model.get("name") or model_id
+        preferred = compute_preferred_effort(reasoning, quality, quality_effort)
         entries.append(
             {
                 "id": model_id,
@@ -5372,6 +5501,7 @@ def build_schedules(
                 "quality_source": quality_source,
                 "quality_as_of": quality_as_of,
                 "quality_effort": quality_effort,
+                **preferred,
                 "score": balanced_by_id.get(model_id),
                 "max_discount": eff["max_discount"],
                 "sched_note": fmt_sched_note(eff["max_discount"]),
@@ -5943,25 +6073,63 @@ def _published_unlabeled_record(cand):
     }
 
 
-def _published_reasoning_block(cand):
-    """The six published reasoning keys plus the measured depth records.
+def _candidate_reasoning(cand):
+    """Normalized internal reasoning dict for a candidate (with cand-level fallbacks)."""
+    raw = cand.get("reasoning")
+    reasoning = dict(raw) if isinstance(raw, dict) else {}
+    if "default_effort" not in reasoning and cand.get("default_effort") is not None:
+        reasoning["default_effort"] = cand.get("default_effort")
+    if (
+        "supported_efforts" not in reasoning
+        and cand.get("supported_efforts") is not None
+    ):
+        reasoning["supported_efforts"] = list(cand.get("supported_efforts") or [])
+    return reasoning
+
+
+def _build_reasoning_payload(
+    reasoning: dict | None,
+    depths: list,
+    unlabeled: dict | None,
+    quality,
+    quality_effort: str | None,
+) -> dict:
+    """Shared reasoning-block serializer for catalog, filtered, and JSON.
 
     ``is_reasoning`` is an internal flag: neither catalog v6 nor spec §8.4
     publishes it, so it never appears here. ``aa_unlabeled`` is the unlabeled
     AA measurement (index with no effort label) and the row's AA $/task; it
-    is null when AA measured every row at a known effort. It is present
-    whether or not it supplied ``quality``.
+    is null when AA measured every row at a known effort. ``preferred_effort``,
+    ``effort_basis``, and ``highest_supported`` come from the one canonical
+    helper so every surface stays identical.
     """
-    reasoning = cand.get("reasoning") or {}
+    r = reasoning if isinstance(reasoning, dict) else {}
+    preferred = compute_preferred_effort(r if r else None, quality, quality_effort)
     return {
-        "default_effort": reasoning.get("default_effort"),
-        "supported_efforts": reasoning.get("supported_efforts") or [],
-        "default_enabled": reasoning.get("default_enabled"),
-        "mandatory": reasoning.get("mandatory"),
-        "supports_max_tokens": reasoning.get("supports_max_tokens"),
-        "depths": cand.get("reasoning_depths") or [],
-        "aa_unlabeled": _published_unlabeled_record(cand),
+        "default_effort": r.get("default_effort"),
+        "supported_efforts": list(r.get("supported_efforts") or []),
+        "default_enabled": r.get("default_enabled"),
+        "mandatory": r.get("mandatory"),
+        "supports_max_tokens": r.get("supports_max_tokens"),
+        "preferred_effort": preferred["preferred_effort"],
+        "effort_basis": preferred["effort_basis"],
+        "highest_supported": preferred["highest_supported"],
+        "depths": depths,
+        "aa_unlabeled": unlabeled,
     }
+
+
+def _published_reasoning_block(cand):
+    """Published reasoning block for a scored candidate."""
+    reasoning = _candidate_reasoning(cand)
+    quality_effort = (cand.get("quality_record") or {}).get("effort")
+    return _build_reasoning_payload(
+        reasoning,
+        cand.get("reasoning_depths") or [],
+        _published_unlabeled_record(cand),
+        cand.get("quality"),
+        quality_effort,
+    )
 
 
 def _has_unlabeled_aa(cand) -> bool:
@@ -6235,7 +6403,7 @@ LEGENDS = {
                 'reasoning effort QUAL was measured at; {y:"*"} = OpenRouter\'s default (informational)',
                 '{d:"-"} = no AA measurement at all; {c:--depths} shows the depth detail',
                 "{d:unknown} = AA measured without an effort label; it fills QUAL in a",
-                "default run but is not selectable",
+                "default run (not selectable; {c:--depths} marks the recommended target)",
             ],
         ),
         (
@@ -6460,7 +6628,23 @@ DEALS_COLUMNS = (
 DEALS_LEGEND = (
     ("OFF-PEAK", "largest scheduled discount vs the standard rate"),
     ("SCHEDULE", "when the discounted rate applies (UTC)"),
+    (
+        "QUAL",
+        "AA intelligence index and the effort behind it ({d:unknown} = no effort label)",
+    ),
 )
+
+
+def _deal_quality_cell(row: dict) -> str:
+    quality = row["quality"]
+    if quality is None:
+        return "-"
+    effort = row.get("quality_effort")
+    if effort:
+        return f"{fmt_quality(quality)} · {effort}"
+    if "quality_effort" in row:
+        return f"{fmt_quality(quality)} · unknown"
+    return fmt_quality(quality)
 
 
 def print_deals(rows, style=None, bare=False):
@@ -6475,14 +6659,7 @@ def print_deals(rows, style=None, bare=False):
             "MODEL": display_text(row["id"]),
             "OFF-PEAK": row["sched_note"],
             "SCHEDULE": row["sched_detail"] or "--",
-            "QUAL": (
-                fmt_quality(row["quality"])
-                + (
-                    " · unknown"
-                    if row["quality"] is not None and not row.get("quality_effort")
-                    else ""
-                )
-            ),
+            "QUAL": _deal_quality_cell(row),
             "$IN/M": fmt_price(row["offpeak"]["input_per_1m"]),
             "$OUT/M": fmt_price(row["offpeak"]["output_per_1m"]),
             "CTX": fmt_context(row["context"]),
@@ -6565,6 +6742,13 @@ DEPTH_LEGEND = (
             "AA index measured without an effort label; fills QUAL in a default run, not selectable",
         ],
     ),
+    (
+        "{c:→}",
+        [
+            "recommended target for the scored quality; assumed when the",
+            "measurement has no effort label",
+        ],
+    ),
 )
 
 
@@ -6574,8 +6758,8 @@ def print_depth_detail(top, style=None):
     One block per model in the given (rank) order, listing the union of
     OpenRouter-supported and AA-measured efforts, deepest first, followed by an
     ``unknown`` row when AA measured the model without an effort label. Models
-    with neither measured depths nor an unlabeled AA reference get a single
-    ``no AA depth data`` line. Display only: AA $/task never enters the
+    with no supported efforts, measured depths, or unlabeled AA reference get a
+    single ``no AA depth data`` line. Display only: AA $/task never enters the
     weighted score.
     """
     if not top:
@@ -6600,8 +6784,8 @@ def print_depth_detail(top, style=None):
 
     blocks = []
     for rank, cand in enumerate(top, 1):
-        reasoning = cand.get("reasoning") or {}
-        supported = list(reasoning.get("supported_efforts") or [])
+        reasoning_meta = _candidate_reasoning(cand)
+        supported = list(reasoning_meta.get("supported_efforts") or [])
         records = [
             record
             for record in (cand.get("reasoning_depths") or [])
@@ -6609,11 +6793,11 @@ def print_depth_detail(top, style=None):
         ]
         measured = {record["effort"]: record for record in records}
         default = _display_default_effort(cand)
-        is_non_reasoning = reasoning.get("is_reasoning") is False
+        is_non_reasoning = reasoning_meta.get("is_reasoning") is False
         # A non-mandatory single-state model exposes only the "none" toggle.
         single_state_none = (
-            reasoning.get("is_reasoning") is True
-            and reasoning.get("mandatory") is not True
+            reasoning_meta.get("is_reasoning") is True
+            and reasoning_meta.get("mandatory") is not True
             and not supported
         )
         default_cost = (
@@ -6621,6 +6805,11 @@ def print_depth_detail(top, style=None):
             if default
             else None
         )
+        preferred = compute_preferred_effort(
+            reasoning_meta if reasoning_meta else None,
+            cand.get("quality"),
+            (cand.get("quality_record") or {}).get("effort"),
+        )["preferred_effort"]
         efforts = sorted(set(supported) | set(measured), key=order)
         rows = []
         for effort in efforts:
@@ -6643,9 +6832,12 @@ def print_depth_detail(top, style=None):
             if cost and default_cost:
                 value = cost / default_cost
                 ratio = f"{value:.1f}x" if value >= 1 else f"{value:.2f}x"
+            effort_label = f"{effort}*" if effort == default else effort
+            if effort == preferred:
+                effort_label += " →"
             rows.append(
                 [
-                    f"{effort}*" if effort == default else effort,
+                    effort_label,
                     "-" if index is None else f"{index:.1f}",
                     "-" if cost is None else f"{cost:.2f}",
                     ratio,
@@ -6677,7 +6869,7 @@ def print_depth_detail(top, style=None):
                 "cand": cand,
                 "default": default,
                 "rows": rows,
-                "has_table": bool(records) or has_unlabeled,
+                "has_table": bool(rows),
                 "has_unlabeled": has_unlabeled,
                 "missing_default": (
                     bool(default)
@@ -6714,11 +6906,18 @@ def print_depth_detail(top, style=None):
     def emit_row(row):
         out = []
         for index, (cell, padded) in enumerate(zip(row, pad_cells(row))):
-            if index == 0 and cell.endswith("*"):
-                # The default-effort marker is a symbol marker (yellow),
-                # like the main legend's.
-                body = padded[: len(cell) - 1]
-                out.append(body + style.yellow("*") + padded[len(cell) :])
+            if index == 0 and (cell.endswith("*") or cell.endswith(" →")):
+                # The default-effort marker is yellow; the recommended-target
+                # arrow is cyan. Both stay outside the right padding.
+                suffix_pad = padded[len(cell) :]
+                arrow = ""
+                core = cell
+                if core.endswith(" →"):
+                    arrow = " " + style.cyan("→")
+                    core = core[:-2]
+                if core.endswith("*"):
+                    core = core[:-1] + style.yellow("*")
+                out.append(core + arrow + suffix_pad)
             elif index in value_columns and cell.strip() == "-":
                 out.append(style.dim(padded))
             else:
@@ -6757,8 +6956,13 @@ def print_depth_detail(top, style=None):
     print()
     width = max(len(legend_plain(term)) for term, _ in DEPTH_LEGEND)
     for term, lines in DEPTH_LEGEND:
-        label = legend_plain(term).ljust(width)
-        print(style.bold(label) + "  " + render_legend(lines[0], style))
+        pad = " " * (width - len(legend_plain(term)))
+        rendered_term = (
+            render_legend(term, style) + pad
+            if LEGEND_MARKER_RE.search(term)
+            else style.bold(legend_plain(term).ljust(width))
+        )
+        print(rendered_term + "  " + render_legend(lines[0], style))
         for extra in lines[1:]:
             print(" " * (width + 2) + render_legend(extra, style))
 
@@ -6783,95 +6987,98 @@ def print_best(top, args):
     print(display_text(model_id))
 
 
+def _json_row(cand):
+    reasoning_block = _published_reasoning_block(cand)
+    return {
+        "model": cand["id"],
+        "opencode_model": opencode_model_id(cand["id"]),
+        "name": cand["name"],
+        "score": round(cand["score"], 4),
+        "quality_index": cand["quality"],
+        # Provenance block, verbatim from the quality record resolved
+        # in compute_scores: the winning tier's source and as_of plus
+        # the drift check against OpenRouter's benchmarks. Rows without
+        # a record (pre-endpoint test paths) degrade to None.
+        "quality_source": (cand.get("quality_record") or {}).get("source"),
+        "quality_as_of": (cand.get("quality_record") or {}).get("as_of"),
+        "quality_drift": (cand.get("quality_record") or {}).get("drift"),
+        "quality_or_index": (cand.get("quality_record") or {}).get("or_index"),
+        "quality_or_as_of": (cand.get("quality_record") or {}).get("or_as_of"),
+        # The effort the quality record was measured at. A null value
+        # means either a measured-but-unlabeled record (identified by
+        # reasoning.aa_unlabeled) or a pre-depth legacy record; it is no
+        # longer always "no record".
+        "quality_effort": (cand.get("quality_record") or {}).get("effort"),
+        # The model's effective default effort, duplicated at top level:
+        # data.json rows must keep it after the nested reasoning block is
+        # dropped downstream. Same resolver as the DEPTH cell.
+        "default_effort": _display_default_effort(cand),
+        "preferred_effort": reasoning_block["preferred_effort"],
+        "effort_basis": reasoning_block["effort_basis"],
+        "highest_supported": reasoning_block["highest_supported"],
+        # The published reasoning fields plus the measured depth records;
+        # the internal is_reasoning flag never leaves the process.
+        "reasoning": reasoning_block,
+        "input_usd_per_m": round(cand["price_in"], 6),
+        "output_usd_per_m": round(cand["price_out"], 6),
+        "blended_usd_per_m": round(cand["blended"], 6),
+        "discount": round(cand["discount"], 4)
+        if has_discount(cand["discount"])
+        else None,
+        # Display string from the DISC column's formatter, so the site
+        # shows exactly what the CLI prints instead of re-rounding.
+        "discount_pct": fmt_discount(cand["discount"]),
+        # Tier/schedule fields follow the same precedent: the strings the
+        # site shows are these, never re-formatted downstream.
+        "pricing_tier_prompt_tokens": cand["tier_prompt_tokens"],
+        "base_input_usd_per_m": round(cand["base_price_in"], 6),
+        "base_output_usd_per_m": round(cand["base_price_out"], 6),
+        "tier_note": cand["tier_note"],
+        "sched_note": cand["sched_note"],
+        "sched_detail": cand["sched_detail"],
+        "time_schedule": (
+            cand["sched_note"] + " " + cand["sched_detail"]
+            if cand["sched_detail"]
+            else cand["sched_note"]
+        ),
+        "context_tokens": cand["context"],
+        "age_days": round(cand["age_days"], 1)
+        if cand["age_days"] is not None
+        else None,
+        # Additive keys (Task 9's ROW_KEYS extension pins this exact
+        # key set and order). Risk/spread come from the annotations
+        # block; session_cost_usd is run()'s per-candidate slice of the
+        # Task 7 envelope, shown for the display turn range (run()
+        # attaches it before any output path). Candidates that never
+        # went through either stage (historical test paths) degrade to
+        # null, as does a model the dataset covers only in other turn
+        # ranges.
+        "default_precision": cand.get("default_precision"),
+        "risk_flag": (cand.get("annotations") or {}).get("risk_flag"),
+        "price_spread": (cand.get("annotations") or {}).get("price_spread"),
+        "session_cost_usd": (cand.get("session_cost") or {}).get(
+            SESSION_COST_DISPLAY_TURN_RANGE
+        ),
+        # The cheapest-sub-default note, exactly as the CLI prints it
+        # (Task 11 shows it verbatim). Emit-first: Task 9's ROW_KEYS
+        # pins this key last; pre-endpoint candidates degrade to None.
+        "quant_note": fmt_quant_note(cand.get("annotations")),
+        # Additive quote-retention fact for the site's ZDR/SR badge:
+        # the quoted endpoint's own ZDR-list status, never the
+        # model-level flag. None when no policy was available.
+        "zdr_status": cand.get("zdr_status"),
+        # One extra row key AFTER quant_note -- steering is NOT in
+        # ROW_KEYS. build_site_data's row check is missing-key-only, so
+        # extras pass through (tier_note precedent) and the site
+        # ignores it. The OpenRouter provider routing object (design
+        # section 4.7) the plugin contract reads; pre-endpoint
+        # candidates degrade to None.
+        "steering": cand.get("steering"),
+    }
+
+
 def print_json(top):
-    payload = [
-        {
-            "model": cand["id"],
-            "opencode_model": opencode_model_id(cand["id"]),
-            "name": cand["name"],
-            "score": round(cand["score"], 4),
-            "quality_index": cand["quality"],
-            # Provenance block, verbatim from the quality record resolved
-            # in compute_scores: the winning tier's source and as_of plus
-            # the drift check against OpenRouter's benchmarks. Rows without
-            # a record (pre-endpoint test paths) degrade to None.
-            "quality_source": (cand.get("quality_record") or {}).get("source"),
-            "quality_as_of": (cand.get("quality_record") or {}).get("as_of"),
-            "quality_drift": (cand.get("quality_record") or {}).get("drift"),
-            "quality_or_index": (cand.get("quality_record") or {}).get("or_index"),
-            "quality_or_as_of": (cand.get("quality_record") or {}).get("or_as_of"),
-            # The effort the quality record was measured at. A null value
-            # means either a measured-but-unlabeled record (identified by
-            # reasoning.aa_unlabeled) or a pre-depth legacy record; it is no
-            # longer always "no record".
-            "quality_effort": (cand.get("quality_record") or {}).get("effort"),
-            # The model's effective default effort, duplicated at top level:
-            # data.json rows must keep it after the nested reasoning block is
-            # dropped downstream. Same resolver as the DEPTH cell.
-            "default_effort": _display_default_effort(cand),
-            # The six published reasoning fields plus the measured depth
-            # records; the internal is_reasoning flag never leaves the
-            # process (catalog v6 and spec §8.4 publish only these keys).
-            "reasoning": _published_reasoning_block(cand),
-            "input_usd_per_m": round(cand["price_in"], 6),
-            "output_usd_per_m": round(cand["price_out"], 6),
-            "blended_usd_per_m": round(cand["blended"], 6),
-            "discount": round(cand["discount"], 4)
-            if has_discount(cand["discount"])
-            else None,
-            # Display string from the DISC column's formatter, so the site
-            # shows exactly what the CLI prints instead of re-rounding.
-            "discount_pct": fmt_discount(cand["discount"]),
-            # Tier/schedule fields follow the same precedent: the strings the
-            # site shows are these, never re-formatted downstream.
-            "pricing_tier_prompt_tokens": cand["tier_prompt_tokens"],
-            "base_input_usd_per_m": round(cand["base_price_in"], 6),
-            "base_output_usd_per_m": round(cand["base_price_out"], 6),
-            "tier_note": cand["tier_note"],
-            "sched_note": cand["sched_note"],
-            "sched_detail": cand["sched_detail"],
-            "time_schedule": (
-                cand["sched_note"] + " " + cand["sched_detail"]
-                if cand["sched_detail"]
-                else cand["sched_note"]
-            ),
-            "context_tokens": cand["context"],
-            "age_days": round(cand["age_days"], 1)
-            if cand["age_days"] is not None
-            else None,
-            # Additive keys (Task 9's ROW_KEYS extension pins this exact
-            # key set and order). Risk/spread come from the annotations
-            # block; session_cost_usd is run()'s per-candidate slice of the
-            # Task 7 envelope, shown for the display turn range (run()
-            # attaches it before any output path). Candidates that never
-            # went through either stage (historical test paths) degrade to
-            # null, as does a model the dataset covers only in other turn
-            # ranges.
-            "default_precision": cand.get("default_precision"),
-            "risk_flag": (cand.get("annotations") or {}).get("risk_flag"),
-            "price_spread": (cand.get("annotations") or {}).get("price_spread"),
-            "session_cost_usd": (cand.get("session_cost") or {}).get(
-                SESSION_COST_DISPLAY_TURN_RANGE
-            ),
-            # The cheapest-sub-default note, exactly as the CLI prints it
-            # (Task 11 shows it verbatim). Emit-first: Task 9's ROW_KEYS
-            # pins this key last; pre-endpoint candidates degrade to None.
-            "quant_note": fmt_quant_note(cand.get("annotations")),
-            # Additive quote-retention fact for the site's ZDR/SR badge:
-            # the quoted endpoint's own ZDR-list status, never the
-            # model-level flag. None when no policy was available.
-            "zdr_status": cand.get("zdr_status"),
-            # One extra row key AFTER quant_note -- steering is NOT in
-            # ROW_KEYS. build_site_data's row check is missing-key-only, so
-            # extras pass through (tier_note precedent) and the site
-            # ignores it. The OpenRouter provider routing object (design
-            # section 4.7) the plugin contract reads; pre-endpoint
-            # candidates degrade to None.
-            "steering": cand.get("steering"),
-        }
-        for cand in top
-    ]
-    print(json.dumps(payload, indent=2))
+    print(json.dumps([_json_row(cand) for cand in top], indent=2))
 
 
 def _enrich_filtered_entries(
@@ -6958,6 +7165,8 @@ def _enrich_filtered_entries(
             continue
         reasoning = pseudo.get("reasoning")
         reasoning = reasoning if isinstance(reasoning, dict) else {}
+        filtered_quality = record["index"] if record else None
+        filtered_effort = record.get("effort") if record else None
         out.append(
             {
                 **entry,
@@ -6966,20 +7175,18 @@ def _enrich_filtered_entries(
                     "coding_index": bench.get("coding_index"),
                     "agentic_index": bench.get("agentic_index"),
                 },
-                "quality": record["index"] if record else None,
+                "quality": filtered_quality,
                 "quality_match": filtered_source_by_id.get(model_id),
                 "quality_as_of": record.get("as_of") if record else None,
                 "quality_drift": record.get("drift") if record else None,
-                "quality_effort": record.get("effort") if record else None,
-                "reasoning": {
-                    "default_effort": reasoning.get("default_effort"),
-                    "supported_efforts": reasoning.get("supported_efforts") or [],
-                    "default_enabled": reasoning.get("default_enabled"),
-                    "mandatory": reasoning.get("mandatory"),
-                    "supports_max_tokens": reasoning.get("supports_max_tokens"),
-                    "depths": depths,
-                    "aa_unlabeled": unlabeled_rec,
-                },
+                "quality_effort": filtered_effort,
+                "reasoning": _build_reasoning_payload(
+                    reasoning,
+                    depths,
+                    unlabeled_rec,
+                    filtered_quality,
+                    filtered_effort,
+                ),
             }
         )
     return out
@@ -7106,8 +7313,7 @@ def build_catalog(
         if not isinstance(record, dict):
             record = quality_by_id.get(cand["id"])
             record = record if isinstance(record, dict) else None
-        reasoning = cand.get("reasoning")
-        reasoning = reasoning if isinstance(reasoning, dict) else {}
+        reasoning = _candidate_reasoning(cand)
         depths = [
             {
                 "effort": depth.get("effort"),
@@ -7225,15 +7431,13 @@ def build_catalog(
                 # cost_per_task_usd/source/as_of -- `index`, never
                 # `quality_index`).
                 "quality_effort": record.get("effort") if record else None,
-                "reasoning": {
-                    "default_effort": reasoning.get("default_effort"),
-                    "supported_efforts": reasoning.get("supported_efforts") or [],
-                    "default_enabled": reasoning.get("default_enabled"),
-                    "mandatory": reasoning.get("mandatory"),
-                    "supports_max_tokens": reasoning.get("supports_max_tokens"),
-                    "depths": depths,
-                    "aa_unlabeled": _published_unlabeled_record(cand),
-                },
+                "reasoning": _build_reasoning_payload(
+                    reasoning,
+                    depths,
+                    _published_unlabeled_record(cand),
+                    cand["quality"],
+                    record.get("effort") if record else None,
+                ),
                 "scores": {**scores, "overall": overall},
                 # Additive provider-aware blocks (schema v3), verbatim from
                 # the candidate. Candidates that never went through the

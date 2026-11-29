@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Canonical `preferred_effort`, `effort_basis`, and `highest_supported` computed
+  once per model and emitted across `catalog.json` (`models[].reasoning`,
+  `filtered[].reasoning`, `schedules[]`), `data.json`, CLI `--json`,
+  CLI `--depths` (`→` target marker, plus supported-effort tables for models
+  with no measured AA depths), the website depth table and tooltips, and
+  `litellm_steering.json` (`effort_basis`, `highest_supported`, and
+  `provider_reasoning` ordered by endpoint `reasoning_effort` capability).
+  Promoted unlabeled AA rows prefer the highest selectable non-`none` effort;
+  known measured rows keep their measured effort; unscored and non-reasoning
+  models keep `null`.
 - `--safety-retention {none,google,all}` (default `none`). OpenRouter's ZDR
   list also carries Safety Retention endpoints, which may store prompts to
   investigate abuse; they are no longer counted as ZDR unless the mode allows
@@ -52,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- CLI `--off-peak` deals now display the effort suffix (`NN.N · <effort>`, or
+  `· unknown` when null) on every scored deal row, matching the website.
+- `build_schedules` enforces the same `supported_efforts` support check on
+  depth/OR tiers as `resolve_quality`, so explicit `--reasoning-effort`
+  runs do not borrow unsupported efforts on schedule-only models.
 - Quality: an AA index measured without a reasoning-effort label now fills
   `QUAL` in a default run, as the last tier after every measured depth and the
   known non-reasoning OpenRouter trio. The record keeps `quality_effort: null`

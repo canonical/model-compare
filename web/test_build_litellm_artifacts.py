@@ -600,6 +600,156 @@ def test_steering_missing_steering_fails():
         bla.build_steering(catalog, raw, "deadbee", warnings)
 
 
+def test_reasoning_present_null_preferred_does_not_fallback_to_default():
+    catalog = _basic_catalog()
+    model = catalog["models"][0]
+    model["quality"] = None
+    model["quality_match"] = None
+    model["quality_as_of"] = None
+    model["quality_drift"] = None
+    model["quality_effort"] = None
+    model["reasoning"].update(
+        {
+            "preferred_effort": None,
+            "effort_basis": None,
+            "highest_supported": "max",
+        }
+    )
+    catalog["sources"]["aa"]["matched_aa"] -= 1
+    catalog["sources"]["aa"]["matched_default"] -= 1
+    raw, warnings = _rate_card_bytes()
+    steering = bla.build_steering(catalog, raw, "deadbee", warnings)
+    entry = steering["openrouter/z-ai/glm-5.3"]
+    assert entry["reasoning"]["preferred"] is None
+    assert entry["reasoning"]["effort_basis"] is None
+    assert entry["reasoning"]["highest_supported"] == "max"
+    assert entry["reasoning"]["model_default"] == {"effort": "high"}
+    assert entry["provider_reasoning"] is None
+
+
+def test_reasoning_unlabeled_uses_canonical_preferred_and_sibling_basis():
+    catalog = _basic_catalog()
+    model = catalog["models"][0]
+    model["quality"] = 27.8
+    model["quality_match"] = "aa"
+    model["quality_effort"] = None
+    model["reasoning"].update(
+        {
+            "preferred_effort": "max",
+            "effort_basis": "unlabeled",
+            "highest_supported": "max",
+        }
+    )
+    raw, warnings = _rate_card_bytes()
+    steering = bla.build_steering(catalog, raw, "deadbee", warnings)
+    r = steering["openrouter/z-ai/glm-5.3"]["reasoning"]
+    assert r["preferred"] == {"effort": "max"}
+    assert r["effort_basis"] == "unlabeled"
+    assert r["highest_supported"] == "max"
+    assert r["model_default"] == {"effort": "high"}
+
+
+def test_provider_reasoning_reorders_capable_unknown_incapable():
+    catalog = _basic_catalog()
+    model = catalog["models"][0]
+    model["steering"]["provider"]["order"] = [
+        "incapable/fp8",
+        "unknown/fp8",
+        "capable/fp8",
+    ]
+    model["endpoints"] = [
+        {
+            **model["endpoints"][0],
+            "tag": "incapable/fp8",
+            "supported_parameters": ["tools"],
+        },
+        {
+            **model["endpoints"][0],
+            "tag": "unknown/fp8",
+            "supported_parameters": None,
+        },
+        {
+            **model["endpoints"][0],
+            "tag": "capable/fp8",
+            "supported_parameters": ["tools", "reasoning_effort"],
+        },
+    ]
+    raw, warnings = _rate_card_bytes()
+    steering = bla.build_steering(catalog, raw, "deadbee", warnings)
+    entry = steering["openrouter/z-ai/glm-5.3"]
+    # Price-first order stays intact on `provider`; `provider_reasoning` reorders.
+    assert entry["provider"]["order"] == ["incapable/fp8", "unknown/fp8", "capable/fp8"]
+    assert entry["provider_reasoning"]["order"] == [
+        "capable/fp8",
+        "unknown/fp8",
+        "incapable/fp8",
+    ]
+    assert entry["provider_reasoning"]["ignore"] == entry["provider"]["ignore"]
+    assert "provider_strict_reasoning" not in entry
+
+
+def test_reasoning_canonical_fields_not_clobbered_by_supports_reasoning_heuristic():
+    # 1. Model with supported_efforts: ["none"] and omitted mandatory/default_enabled.
+    cat_none_only = _basic_catalog()
+    m1 = cat_none_only["models"][0]
+    m1["quality_effort"] = "none"
+    m1["reasoning"] = {
+        "default_effort": "none",
+        "supported_efforts": ["none"],
+        "default_enabled": None,
+        "mandatory": None,
+        "supports_max_tokens": None,
+        "preferred_effort": "none",
+        "effort_basis": "measured",
+        "highest_supported": "none",
+        "depths": [
+            {
+                "effort": "none",
+                "index": 50.0,
+                "cost_per_task_usd": 0.1,
+                "source": "aa",
+                "as_of": "t1",
+            }
+        ],
+    }
+    raw, warnings = _rate_card_bytes()
+    steering1 = bla.build_steering(cat_none_only, raw, "deadbee", warnings)
+    r1 = steering1["openrouter/z-ai/glm-5.3"]["reasoning"]
+    assert r1["preferred"] == {"effort": "none"}
+    assert r1["effort_basis"] == "measured"
+    assert r1["highest_supported"] == "none"
+
+    # 2. Single-state model with supported_efforts: [], mandatory/default_enabled: None,
+    # measured at "none".
+    cat_single = _basic_catalog()
+    m2 = cat_single["models"][0]
+    m2["quality_effort"] = "none"
+    m2["reasoning"] = {
+        "default_effort": "none",
+        "supported_efforts": [],
+        "default_enabled": None,
+        "mandatory": None,
+        "supports_max_tokens": None,
+        "preferred_effort": "none",
+        "effort_basis": "measured",
+        "highest_supported": None,
+        "depths": [
+            {
+                "effort": "none",
+                "index": 50.0,
+                "cost_per_task_usd": 0.1,
+                "source": "aa",
+                "as_of": "t1",
+            }
+        ],
+    }
+    steering2 = bla.build_steering(cat_single, raw, "deadbee", warnings)
+    r2 = steering2["openrouter/z-ai/glm-5.3"]["reasoning"]
+    assert r2["preferred"] == {"effort": "none"}
+    assert r2["effort_basis"] == "measured"
+    assert r2["highest_supported"] is None
+
+
 def test_merge_clean():
     raw, warnings = _rate_card_bytes()
     merged, status = bla.build_merge_status(

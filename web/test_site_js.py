@@ -235,8 +235,8 @@ def test_site_references_the_external_assets():
     # links them, and its CSP allows same-origin assets but no inline
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
-    assert '<link rel="stylesheet" href="style.css?v=0.8.0-10" />' in html
-    assert '<script src="app.js?v=0.8.0-10" defer></script>' in html
+    assert '<link rel="stylesheet" href="style.css?v=0.8.0-11" />' in html
+    assert '<script src="app.js?v=0.8.0-11" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -1214,7 +1214,7 @@ def test_quality_tooltip_names_source_and_as_of_per_source():
     assert (
         html.count(
             "AA intelligence index at the model's best measured selectable"
-            " depth — hover a cell for its source, as-of date, and drift notes"
+            " depth — hover a cell for its source, as-of date, recommended target, and drift notes"
         )
         == 1
     )
@@ -1353,8 +1353,7 @@ def test_quality_tooltip_deals_row_with_provenance():
         "})()"
     )
     assert out == (
-        "AA intelligence index - source: catalog, as of 2026-10-17, "
-        "measured at high"
+        "AA intelligence index - source: catalog, as of 2026-10-17, measured at high"
     )
 
 
@@ -1607,14 +1606,17 @@ def test_unlabeled_reference_note():
     assert (
         run_js("unlabeledCaveat({index: 27.8, cost_per_task_usd: 0.58})")
         == "AA measured this model without a reasoning-effort label; the "
-        "score fills QUAL in a default run but is not selectable, so a "
-        "selectable effort may score differently."
+        "score fills QUAL in a default run, so a selectable effort may "
+        "score differently."
     )
     assert (
-        run_js("unlabeledCaveat({index: 27.8, cost_per_task_usd: null})")
+        run_js(
+            "unlabeledCaveat({index: 27.8, cost_per_task_usd: null}, "
+            "{preferred_effort: 'max'})"
+        )
         == "AA measured this model without a reasoning-effort label; the "
-        "score fills QUAL in a default run but is not selectable, so a "
-        "selectable effort may score differently."
+        "score fills QUAL in a default run, and the recommended target is "
+        "max (assumed; a selectable effort may score differently)."
     )
     assert run_js("unlabeledCaveat(null)") is None
     assert run_js("unlabeledRecord({reasoning: {aa_unlabeled: {index: 27.8}}})") == {
@@ -1642,12 +1644,108 @@ def test_quality_tooltip_explains_unlabeled_reference():
     )
 
 
+def test_depth_rows_recommended_and_selected_for_promoted_row():
+    out = run_js(
+        "depthRows({quality:27.8,quality_effort:null,default_effort:'high',"
+        "preferred_effort:'max',effort_basis:'unlabeled',"
+        "supported_efforts:['max','high'],"
+        "reasoning:{preferred_effort:'max',effort_basis:'unlabeled',"
+        "aa_unlabeled:{index:27.8}}})"
+    )
+    by_effort = {r["effort"]: r for r in out}
+    assert by_effort["max"]["recommended"] is True
+    assert by_effort["max"]["selected"] is False
+    assert by_effort["high"]["recommended"] is False
+    assert by_effort["unknown"]["selected"] is True
+    assert by_effort["unknown"]["recommended"] is False
+
+
+def test_depth_table_renders_recommended_class_and_arrow():
+    entry = {
+        "id": "z-ai/glm-5.3-flash",
+        "quality": 27.8,
+        "quality_effort": None,
+        "reasoning": {
+            "default_effort": "high",
+            "supported_efforts": ["max", "high"],
+            "preferred_effort": "max",
+            "effort_basis": "unlabeled",
+            "highest_supported": "max",
+            "depths": [],
+            "aa_unlabeled": {
+                "index": 27.8,
+                "cost_per_task_usd": 0.58,
+                "source": "aa",
+                "as_of": "t1",
+            },
+        },
+    }
+    out = run_js(
+        "(function () {"
+        f" var tbl = depthTable({json.dumps(entry)});"
+        " var rows = tbl.children[1].children;"
+        " return rows.map(function (tr) {"
+        "   return {cls: tr.className, effort: tr.children[0].textContent};"
+        " });"
+        "})()"
+    )
+    assert out[0] == {"cls": "depth-recommended", "effort": "max →"}
+    assert out[1] == {"cls": "", "effort": "high*"}
+    assert out[2] == {"cls": "depth-selected", "effort": "unknown"}
+    effort_tip = run_js(
+        f"depthTable({json.dumps(entry)}).children[0].children[0].children[0].title"
+    )
+    assert "→ = recommended target" in effort_tip
+
+
+def test_quality_tooltip_all_four_preferred_effort_states():
+    # 1. Measured
+    measured = run_js(
+        "qualityTooltip({quality_source:'aa',quality_as_of:'t1',quality_index:50.0,"
+        "quality_effort:'high',preferred_effort:'high',effort_basis:'measured'})"
+    )
+    assert measured.endswith(", measured at high")
+    # 2. Promoted with target
+    promoted_target = run_js(
+        "qualityTooltip({quality_source:'aa',quality_as_of:'t1',quality_index:27.8,"
+        "quality_effort:null,preferred_effort:'max',effort_basis:'unlabeled'})"
+    )
+    assert (
+        "measured without an effort label; recommended target: max (assumed)"
+        in promoted_target
+    )
+    # 3. Promoted with null target
+    promoted_none = run_js(
+        "qualityTooltip({quality_source:'aa',quality_as_of:'t1',quality_index:27.8,"
+        "quality_effort:null,preferred_effort:null,effort_basis:null})"
+    )
+    assert (
+        "measured without an effort label; no selectable effort to pin" in promoted_none
+    )
+    # 4. Old data without preferred_effort still degrades cleanly
+    legacy_promoted = run_js(
+        "qualityTooltip({quality_source:'aa',quality_as_of:'t1',quality_index:27.8,"
+        "quality_effort:null})"
+    )
+    assert "measured without an effort label" in legacy_promoted
+    assert "null" not in legacy_promoted
+
+
 def test_depth_tooltip_promoted_record():
+    assert (
+        run_js(
+            "depthTooltip({quality_index:27.8,quality_effort:null,"
+            "preferred_effort:'max',effort_basis:'unlabeled'})"
+        )
+        == "This model's quality was measured without a reasoning-effort "
+        "label, so QUAL uses that score in a default run; recommended target: "
+        "max (assumed)."
+    )
     assert (
         run_js("depthTooltip({quality_index:27.8,quality_effort:null})")
         == "This model's quality was measured without a reasoning-effort "
         "label, so QUAL uses that score in a default run; no selectable "
-        "effort can be pinned to it."
+        "effort to pin."
     )
 
 
@@ -1723,8 +1821,8 @@ def test_depth_detail_row_shows_unlabeled_reference():
         "lastCells": ["unknown", "27.8", "0.58", "-", "not selectable"],
         "caveatClass": "endpoint-note",
         "caveat": "AA measured this model without a reasoning-effort label; "
-        "the score fills QUAL in a default run but is not selectable, so a "
-        "selectable effort may score differently.",
+        "the score fills QUAL in a default run, so a selectable effort may "
+        "score differently.",
     }
 
 
@@ -1760,8 +1858,8 @@ def test_depth_detail_row_unlabeled_reference_replaces_no_data_line():
         "tableRows": 1,
         "rowCells": ["unknown", "26.7", "-", "-", "not selectable"],
         "caveat": "AA measured this model without a reasoning-effort label; "
-        "the score fills QUAL in a default run but is not selectable, so a "
-        "selectable effort may score differently.",
+        "the score fills QUAL in a default run, so a selectable effort may "
+        "score differently.",
     }
 
 
@@ -1778,8 +1876,7 @@ def test_fmt_effort_and_depth_tooltip_for_unlabeled_aa():
     )
     assert out["effort"] == "unknown"
     assert (
-        out["tip"]
-        == "AA measured this model without a reasoning-effort label; this "
+        out["tip"] == "AA measured this model without a reasoning-effort label; this "
         "run pins an effort, so QUAL stays blank. Expand the row for the "
         "reference."
     )
@@ -1791,6 +1888,7 @@ def test_fmt_effort_and_depth_tooltip_for_unlabeled_aa():
             "ratio": None,
             "selectable": False,
             "selected": False,
+            "recommended": False,
             "default": False,
             "unlabeled": True,
         }
@@ -2807,7 +2905,7 @@ def test_plugin_lightbox_ignores_modified_clicks_and_closes_on_backdrop():
 def test_every_page_has_the_tight_csp():
     for name in PAGE_FILES:
         html = (SITE_DIR / name).read_text()
-        assert '<link rel="stylesheet" href="style.css?v=0.8.0-10" />' in html, name
+        assert '<link rel="stylesheet" href="style.css?v=0.8.0-11" />' in html, name
         assert "Content-Security-Policy" in html, name
         assert "default-src 'none'" in html, name
         assert "unsafe-inline" not in html, name
@@ -2826,7 +2924,7 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-10" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-11" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index

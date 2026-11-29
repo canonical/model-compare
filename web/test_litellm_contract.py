@@ -223,3 +223,16 @@ def test_readable_artifacts_are_deterministic():
     second = bla.serialize_readable(bla.build_rate_card(catalog)[0])
     assert first == second
     assert first.endswith(b"\n")
+
+
+def test_contract_preferred_stays_wire_ready_without_basis():
+    _, _, _, steering, _, _ = _artifacts()
+    key = "openrouter/z-ai/glm-5.3"
+    entry = steering[key]
+    assert entry["reasoning"]["preferred"] == {"effort": "max"}
+    assert "effort_basis" in entry["reasoning"]
+    assert "highest_supported" in entry["reasoning"]
+    applied = apply_steering({"model": key}, steering, key)
+    assert applied["extra_body"]["reasoning"] == {"effort": "max"}
+    assert "basis" not in applied["extra_body"]["reasoning"]
+    assert "effort_basis" not in applied["extra_body"]["reasoning"]

@@ -42,6 +42,9 @@ def make_row(**overrides):
         # null is its unknown-effort degradation.
         "quality_effort": None,
         "default_effort": None,
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
         # data.json v4 row key (endpoint-level ZDR): the quoted endpoint's
         # status; null is the policy-unavailable degradation.
         "zdr_status": "strict",
@@ -2965,3 +2968,134 @@ def test_validate_catalog_entry_point(tmp_path, capsys):
     invalid.write_text(json.dumps({"schema_version": 7}))
     assert bsd.main(["--validate-catalog", str(invalid)]) == 1
     assert "error: invalid catalog" in capsys.readouterr().err
+
+
+def test_validate_catalog_reasoning_rejects_bad_preferred_effort():
+    base = {
+        "default_effort": "high",
+        "supported_efforts": ["high", "low"],
+        "default_enabled": True,
+        "mandatory": False,
+        "supports_max_tokens": False,
+        "preferred_effort": "high",
+        "effort_basis": "measured",
+        "highest_supported": "high",
+        "depths": [],
+    }
+    bad_cases = [
+        {**base, "preferred_effort": "reasoning"},
+        {**base, "preferred_effort": ""},
+        {**base, "effort_basis": "guess"},
+        {**base, "preferred_effort": None, "effort_basis": "measured"},
+        {**base, "preferred_effort": "high", "effort_basis": None},
+        {
+            **base,
+            "supported_efforts": ["high", "none"],
+            "preferred_effort": "none",
+            "effort_basis": "unlabeled",
+        },
+        {
+            **base,
+            "supported_efforts": ["high", "none"],
+            "mandatory": True,
+            "preferred_effort": "none",
+            "effort_basis": "measured",
+        },
+        {
+            **base,
+            "supported_efforts": ["high", "none"],
+            "mandatory": True,
+            "highest_supported": "none",
+        },
+        {**base, "preferred_effort": "max"},
+        {**base, "preferred_effort": "high", "effort_basis": "measured"}
+        | {"supported_efforts": [], "highest_supported": "high"},
+    ]
+    for case in bad_cases:
+        doc = make_catalog()
+        doc["models"][0]["reasoning"] = case
+        with pytest.raises(ValueError):
+            bsd.validate_catalog(doc)
+
+
+def test_validate_catalog_reasoning_accepts_single_state_measured_none_and_old_shape():
+    doc = make_catalog()
+    doc["models"][0]["reasoning"] = {
+        "default_effort": "none",
+        "supported_efforts": [],
+        "default_enabled": False,
+        "mandatory": False,
+        "supports_max_tokens": False,
+        "preferred_effort": "none",
+        "effort_basis": "measured",
+        "highest_supported": None,
+        "depths": [],
+    }
+    bsd.validate_catalog(doc)
+    # Old catalog lacking the three keys still validates.
+    old = make_catalog()
+    bsd.validate_catalog(old)
+
+
+def test_validate_catalog_endpoints_supported_parameters():
+    doc = make_catalog()
+    ep = {
+        "provider_name": "Novita",
+        "tag": "novita/fp8",
+        "quantization": "fp8",
+        "pricing": {"prompt": 1.0, "completion": 2.0},
+        "context_length": 1_000_000,
+        "status": 0,
+        "service_tier": None,
+        "supported_parameters": ["tools", "reasoning_effort"],
+    }
+    doc["models"][0]["endpoints"] = [ep]
+    bsd.validate_catalog(doc)
+
+    doc["models"][0]["endpoints"] = [{**ep, "supported_parameters": None}]
+    bsd.validate_catalog(doc)
+
+    for bad in ("reasoning_effort", [""], [123]):
+        doc["models"][0]["endpoints"] = [{**ep, "supported_parameters": bad}]
+        with pytest.raises(ValueError):
+            bsd.validate_catalog(doc)
+
+
+def test_build_data_preserves_preferred_effort_fields_across_priorities_and_schedules():
+    rows = make_priorities()
+    for p in ("balanced", "price", "quality"):
+        rows[p][0].update(
+            preferred_effort="max",
+            effort_basis="unlabeled",
+            highest_supported="max",
+        )
+    nonzdr = make_priorities()
+    nonzdr["balanced"][0].update(
+        preferred_effort="high",
+        effort_basis="measured",
+        highest_supported="max",
+    )
+    catalog = make_catalog()
+    sched = _schedule_entry("acme/deal", 0.3)
+    sched.update(
+        quality=27.8,
+        quality_source="aa",
+        quality_effort=None,
+        preferred_effort="max",
+        effort_basis="unlabeled",
+        highest_supported="max",
+    )
+    catalog["schedules"] = [sched]
+    data = bsd.build_data(
+        "openrouter/acme/model-a",
+        rows,
+        catalog=catalog,
+        nonzdr_priorities=nonzdr,
+    )
+    assert data["priorities"]["balanced"][0]["preferred_effort"] == "max"
+    assert data["priorities"]["balanced"][0]["effort_basis"] == "unlabeled"
+    assert data["priorities"]["balanced"][0]["highest_supported"] == "max"
+    assert data["priorities_nonzdr"]["balanced"][0]["preferred_effort"] == "high"
+    assert data["schedules"][0]["preferred_effort"] == "max"
+    assert data["schedules"][0]["effort_basis"] == "unlabeled"
+    assert data["schedules"][0]["highest_supported"] == "max"

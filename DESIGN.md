@@ -284,9 +284,10 @@ record (`index`, `cost_per_task_usd`, `source`, `as_of`) whether or not it
 supplied the main score. `DEPTH` displays `unknown`, the Simple view and the
 website display `NN.N · unknown`, and both CLI `--depths` and the site's depth
 detail table append a trailing `unknown` row (not selectable, `vs default` `-`)
-with a caveat that a selectable effort may score differently. An explicit
-`--reasoning-effort` never uses it: `QUAL` stays `-` and the reference stays
-display-only. A trailing parenthetical that names no recognized effort (for
+and mark the recommended target effort (`→`, computed once as `preferred_effort`,
+with `effort_basis: "unlabeled"`) whenever the model exposes discrete efforts.
+An explicit `--reasoning-effort` never uses it: `QUAL` stays `-` and the
+reference stays display-only. A trailing parenthetical that names no recognized effort (for
 example "(Novel Shape)") is not treated as unlabeled: it is display-only and
 never promoted.
 
@@ -566,7 +567,8 @@ carry both `model` (bare catalog id) and `opencode_model` (provider-qualified
 id), `discount_pct` (the `DISC` column's display string, e.g., `25%` or `--`),
 the quality provenance fields (`quality_source`, `quality_as_of`,
 `quality_drift`, `quality_or_index`, `quality_or_as_of`, `quality_effort`,
-`default_effort`; `quality_effort: null` means a measured-but-unlabeled record,
+`default_effort`, `preferred_effort`, `effort_basis`, `highest_supported`;
+`quality_effort: null` means a measured-but-unlabeled record,
 identified by `reasoning.aa_unlabeled`, or a legacy/unmatched record),
 `quant_note` (cheapest non-baseline endpoint and price
 spread), `steering`, and the tiered/schedule fields
@@ -685,7 +687,7 @@ row; a known non-reasoning model may use the
 OpenRouter trio with `quality_effort: "none"`, but a reasoning model never
 uses the trio; a default run may instead use a finite unlabeled AA
 measurement, copying `quality_effort: null`), `quality_effort`/`quality_as_of`/`quality_source` (the winning
-record's provenance, hydrated verbatim on unkeyed runs), `score` (the balanced
+record's provenance, hydrated verbatim on unkeyed runs), `preferred_effort`/`effort_basis`/`highest_supported` (computed by the same helper as `models`, and projected onto `data.json` schedules), `score` (the balanced
 overall for candidates, else `null`), `max_discount` (4-decimal-rounded), `sched_note`,
 `sched_detail`, `peak`/`offpeak` price blocks (per-1M; `offpeak` is the
 cheapest window) and the full `schedule` window list. Schedule entries are
@@ -751,7 +753,13 @@ was unavailable) (plus `steering`, below).
 effective default, not the raw pre-select value),
 `supported_efforts` (expanded from `null` to the full gateway set, never
 `null`; an omitted field stays empty), `default_enabled`, `mandatory`,
-`supports_max_tokens` (the raw flags, for provenance), `depths` (the
+`supports_max_tokens` (the raw flags, for provenance), `preferred_effort`
+(the canonical target effort to run at for the scored quality: the measured
+gateway effort when known, the highest selectable non-`none` effort when
+promoted unlabeled, or `null` when unscored/non-reasoning/single-state),
+`effort_basis` (`"measured"`, `"unlabeled"`, or `null`), `highest_supported`
+(the highest accepted gateway effort excluding mandatory `none`, or `null`),
+`depths` (the
 per-depth records above; empty only when no source measured an effort) and
 `aa_unlabeled` (the unlabeled AA measurement record: the AA index and AA
 `$/task` measured without an effort label, with its source and `as_of`; null
@@ -759,8 +767,9 @@ when AA measured every row at a known effort. A default run may use it for
 `quality`, in which case the main record's `quality_effort` is `null`). A
 non-reasoning model with an
 AA or OpenRouter record carries exactly one `none` record. `--json` emits the
-same block, with its own top-level `default_effort` duplicated so `data.json`
-rows keep it after the nested block is dropped.
+same block, with its own top-level `default_effort`, `preferred_effort`,
+`effort_basis`, and `highest_supported` duplicated so `data.json`
+rows keep them after the nested block is dropped.
 
 **The `pricing` block describes the baseline endpoint.** The baseline is the
 cheapest live (status-0) baseline-eligible endpoint at the model's default
@@ -994,8 +1003,13 @@ contract above.
   generated_at, source_revision, catalog_schema_version, rate_card_sha256,
   entries, warnings). Each entry carries the catalog `steering.provider`
   verbatim, `provider_strict` (one endpoint from `order[0]`, no fallbacks,
-  `max_price` at the base per-1M prices, baseline quantization only), and
-  `reasoning` (preferred rank effort, model default, supported efforts,
+  `max_price` at the base per-1M prices, baseline quantization only),
+  `provider_reasoning` (a copy of `provider` when `preferred` is non-null,
+  reordered so endpoints advertising `reasoning_effort` come first, unknown
+  capability next, and non-advertising endpoints last; `null` when
+  `preferred` is `null`), and
+  `reasoning` (`preferred` as `{"effort": ...}` or `null`, sibling
+  `effort_basis` and `highest_supported`, model default, supported efforts,
   mandatory, `supports_max_tokens`). The literal `max` is preserved.
 - `litellm.json` — LiteLLM's upstream map plus the fragment, compactly
   serialized. Keys only in the fragment are added whole. For an overlapping

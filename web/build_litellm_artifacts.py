@@ -745,6 +745,36 @@ def serialize_compact(doc: dict) -> bytes:
     ).encode("utf-8")
 
 
+def _endpoint_reasoning_tier(endpoint: dict | None) -> int:
+    # Tri-state capability rank:
+    #   0 = confirmed capable ("reasoning_effort" in supported_parameters)
+    #   1 = unknown (absent / null / non-list supported_parameters)
+    #   2 = confirmed incapable (list omitting "reasoning_effort")
+    if not isinstance(endpoint, dict):
+        return 1
+    params = endpoint.get("supported_parameters")
+    if not isinstance(params, list):
+        return 1
+    return 0 if "reasoning_effort" in params else 2
+
+
+def _provider_reasoning(
+    copied_provider: dict, endpoints: list | None, preferred: str | None
+) -> dict | None:
+    if preferred is None:
+        return None
+    by_tag = {
+        ep["tag"]: ep
+        for ep in (endpoints or [])
+        if isinstance(ep, dict) and isinstance(ep.get("tag"), str)
+    }
+    reordered = sorted(
+        copied_provider["order"],
+        key=lambda tag: _endpoint_reasoning_tier(by_tag.get(tag)),
+    )
+    return {**copied_provider, "order": reordered}
+
+
 def _reasoning(model: dict) -> dict:
     reasoning = model.get("reasoning")
     reasoning = reasoning if isinstance(reasoning, dict) else {}
@@ -759,9 +789,7 @@ def _reasoning(model: dict) -> dict:
     default = reasoning.get("default_effort")
     if not isinstance(default, str) or default not in GATEWAY_EFFORTS:
         default = None
-    preferred = model.get("quality_effort")
-    if not isinstance(preferred, str) or preferred not in GATEWAY_EFFORTS:
-        preferred = default
+    mandatory = reasoning.get("mandatory") is True
     supports_reasoning = (
         reasoning.get("default_enabled") is not None
         or reasoning.get("mandatory") is not None
@@ -769,15 +797,47 @@ def _reasoning(model: dict) -> dict:
         or reasoning.get("default_effort") == "reasoning"
         or reasoning.get("supports_max_tokens") is True
     )
-    if not supports_reasoning:
-        # A plain non-reasoning model has no effort to pin.
-        preferred = None
-        default = None
+    if "preferred_effort" in reasoning:
+        preferred = reasoning.get("preferred_effort")
+        if not isinstance(preferred, str) or preferred not in GATEWAY_EFFORTS:
+            preferred = None
+        effort_basis = reasoning.get("effort_basis") if preferred else None
+        highest_supported = reasoning.get("highest_supported")
+        if (
+            not isinstance(highest_supported, str)
+            or highest_supported not in GATEWAY_EFFORTS
+        ):
+            highest_supported = None
+        if not supports_reasoning and preferred is None and highest_supported is None:
+            default = None
+    else:
+        raw_effort = model.get("quality_effort")
+        if isinstance(raw_effort, str) and raw_effort in GATEWAY_EFFORTS:
+            preferred = raw_effort
+            effort_basis = "measured"
+        else:
+            preferred = default
+            effort_basis = None
+        supported_set = set(supported)
+        selectable = [
+            effort
+            for effort in GATEWAY_EFFORTS
+            if effort in supported_set and not (mandatory and effort == "none")
+        ]
+        highest_supported = selectable[0] if selectable else None
+        if not supports_reasoning:
+            # A plain non-reasoning model has no effort to pin.
+            preferred = None
+            default = None
+            effort_basis = None
+            highest_supported = None
     return {
         "preferred": {"effort": preferred} if preferred else None,
+        "effort_basis": effort_basis,
+        "highest_supported": highest_supported,
         "model_default": {"effort": default} if default else None,
         "supported_efforts": supported,
-        "mandatory": reasoning.get("mandatory") is True,
+        "mandatory": mandatory,
         "supports_max_tokens": reasoning.get("supports_max_tokens"),
     }
 
@@ -830,10 +890,19 @@ def build_steering(
         )
         if quantization in PRECISION_LADDER:
             strict["quantizations"] = [quantization]
+        reasoning_block = _reasoning(model)
+        preferred = (
+            reasoning_block["preferred"]["effort"]
+            if reasoning_block["preferred"] is not None
+            else None
+        )
         entries[key] = {
             "provider": copied_provider,
             "provider_strict": strict,
-            "reasoning": _reasoning(model),
+            "provider_reasoning": _provider_reasoning(
+                copied_provider, model.get("endpoints"), preferred
+            ),
+            "reasoning": reasoning_block,
         }
     meta = {
         "schema_version": STATUS_SCHEMA_VERSION,

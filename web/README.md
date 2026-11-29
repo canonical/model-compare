@@ -29,7 +29,9 @@ after the first v6 publish. The unlabeled-quality promotion bumped it to
 schema 7 for the same reason: promoted models move from no quality record to
 a real AA index, so their scores and ranks are not comparable with v6
 snapshots. The catalog stays schema 6 and `data.json` stays 4; neither shape
-changed.
+changed. Both documents add `preferred_effort`, `effort_basis`, and
+`highest_supported` additively (`litellm_steering.json` stays schema 1 with
+sibling `effort_basis`, `highest_supported`, and `provider_reasoning`).
 
 ## Local preview
 

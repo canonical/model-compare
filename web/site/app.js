@@ -308,6 +308,12 @@
         var defaultEffort =
           row.default_effort || reasoning.default_effort || null;
         var selectedEffort = row.quality_effort || null;
+        var preferredEffort =
+          row.preferred_effort !== undefined
+            ? row.preferred_effort
+            : reasoning.preferred_effort !== undefined
+              ? reasoning.preferred_effort
+              : null;
         var nonReasoning =
           !supported.length && isNonReasoningBlock(reasoning);
         var singleStateNone = isSingleStateToggle(reasoning, supported);
@@ -361,6 +367,7 @@
             ratio: ratio,
             selectable: selectable,
             selected: effort === selectedEffort,
+            recommended: effort === preferredEffort,
             default: effort === defaultEffort,
           };
         });
@@ -377,6 +384,7 @@
             ratio: null,
             selectable: false,
             selected: hasScore && !row.quality_effort,
+            recommended: false,
             default: false,
             unlabeled: true,
           });
@@ -582,22 +590,36 @@
 
       function depthTooltip(row) {
         if (!row) return null;
+        var reasoning = row.reasoning || {};
         if (!row.quality_effort) {
           var score = finiteNumber(
             row.quality_index !== undefined ? row.quality_index : row.quality,
           );
           if (score !== null) {
+            var preferred =
+              row.preferred_effort !== undefined
+                ? row.preferred_effort
+                : reasoning.preferred_effort !== undefined
+                  ? reasoning.preferred_effort
+                  : null;
+            if (preferred) {
+              return (
+                "This model's quality was measured without a reasoning-effort " +
+                "label, so QUAL uses that score in a default run; recommended target: " +
+                preferred +
+                " (assumed)."
+              );
+            }
             return (
               "This model's quality was measured without a reasoning-effort " +
               "label, so QUAL uses that score in a default run; no selectable " +
-              "effort can be pinned to it."
+              "effort to pin."
             );
           }
           return unlabeledRecord(row)
             ? "AA measured this model without a reasoning-effort label; this run pins an effort, so QUAL stays blank. Expand the row for the reference."
             : null;
         }
-        var reasoning = row.reasoning || {};
         var defaultEffort = row.default_effort || reasoning.default_effort;
         var text = "Reasoning effort the QUAL score was measured at";
         if (row.quality_effort === defaultEffort) {
@@ -607,12 +629,27 @@
       }
 
       // Caveat shown below the Depth table when an unknown (unlabeled AA)
-      // row is present: the measurement may supply QUAL in a default run but
-      // cannot be pinned to a selectable effort.
-      function unlabeledCaveat(record) {
+      // row is present: the measurement may supply QUAL in a default run and
+      // any recommended target is shown on the depth row above.
+      function unlabeledCaveat(record, entry) {
         var index = finiteNumber(record && record.index);
         if (index === null) return null;
-        return "AA measured this model without a reasoning-effort label; the score fills QUAL in a default run but is not selectable, so a selectable effort may score differently.";
+        var reasoning = (entry && entry.reasoning) || {};
+        var preferred =
+          entry && entry.preferred_effort !== undefined
+            ? entry.preferred_effort
+            : reasoning.preferred_effort !== undefined
+              ? reasoning.preferred_effort
+              : null;
+        if (preferred) {
+          return (
+            "AA measured this model without a reasoning-effort label; the " +
+            "score fills QUAL in a default run, and the recommended target is " +
+            preferred +
+            " (assumed; a selectable effort may score differently)."
+          );
+        }
+        return "AA measured this model without a reasoning-effort label; the score fills QUAL in a default run, so a selectable effort may score differently.";
       }
 
       // QUAL cell tooltip: where the quality number came from (the source
@@ -662,6 +699,12 @@
         }
         var reasoning = row.reasoning || {};
         var defaultEffort = row.default_effort || reasoning.default_effort;
+        var preferred =
+          row.preferred_effort !== undefined
+            ? row.preferred_effort
+            : reasoning.preferred_effort !== undefined
+              ? reasoning.preferred_effort
+              : null;
         if (row.quality_effort) {
           text += ", measured at " + row.quality_effort;
           if (row.quality_effort === defaultEffort) {
@@ -672,9 +715,22 @@
           // effort behind it is not known. OpenRouter rows are excluded:
           // their snapshot never reports an effort, which is a different
           // fact and not an AA unlabeled measurement.
-          text +=
-            "; measured without an effort label; a selectable effort may " +
-            "score differently";
+          if (preferred) {
+            text +=
+              "; measured without an effort label; recommended target: " +
+              preferred +
+              " (assumed)";
+          } else if (
+            row.preferred_effort !== undefined ||
+            reasoning.preferred_effort !== undefined
+          ) {
+            text +=
+              "; measured without an effort label; no selectable effort to pin";
+          } else {
+            text +=
+              "; measured without an effort label; a selectable effort may " +
+              "score differently";
+          }
         }
         if (row.quality_drift === true && Number.isFinite(row.quality_or_index)) {
           var orDate = qualityAsOf("openrouter", row.quality_or_as_of);
@@ -1104,6 +1160,14 @@
           quality_effort: entry.quality_effort,
           default_effort: reasoning.default_effort,
           supported_efforts: reasoning.supported_efforts,
+          preferred_effort:
+            entry.preferred_effort !== undefined
+              ? entry.preferred_effort
+              : reasoning.preferred_effort,
+          effort_basis:
+            entry.effort_basis !== undefined
+              ? entry.effort_basis
+              : reasoning.effort_basis,
           reasoning: reasoning,
         });
         if (!rows.length) return null;
@@ -1116,7 +1180,8 @@
         [
           [
             "Effort",
-            "Reasoning effort this row scores; * = OpenRouter's default. " +
+            "Reasoning effort this row scores; * = OpenRouter's default; " +
+              "→ = recommended target for the scored quality (assumed when unlabeled). " +
               "OpenRouter's $/M prices are the same at every depth - only " +
               "AA's measurements differ.",
           ],
@@ -1144,10 +1209,15 @@
         var tbody = document.createElement("tbody");
         rows.forEach(function (depth) {
           var tr = document.createElement("tr");
-          if (depth.selected) tr.className = "depth-selected";
-          else if (depth.unlabeled) tr.className = "depth-unlabeled";
+          var cls = [];
+          if (depth.selected) cls.push("depth-selected");
+          else if (depth.unlabeled) cls.push("depth-unlabeled");
+          if (depth.recommended) cls.push("depth-recommended");
+          if (cls.length) tr.className = cls.join(" ");
           [
-            depth.effort + (depth.default ? "*" : ""),
+            depth.effort +
+              (depth.default ? "*" : "") +
+              (depth.recommended ? " →" : ""),
             depth.index === null ? "-" : pyFixed(depth.index, 1),
             depth.cost === null ? "-" : pyFixed(depth.cost, 2),
             fmtDepthRatio(depth.ratio),
@@ -1200,7 +1270,7 @@
         heading.textContent = "Depth";
         td.appendChild(heading);
         var table = depthTable(entry);
-        var caveat = unlabeledCaveat(entry.reasoning.aa_unlabeled);
+        var caveat = unlabeledCaveat(entry.reasoning.aa_unlabeled, entry);
         if (table) {
           td.appendChild(table);
         }

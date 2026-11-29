@@ -1022,7 +1022,7 @@ def test_faq_page_is_linked_from_the_index_footer_and_answers_routing():
     assert 'href="faq.html"' in index[nav_at : index.index("</nav>", nav_at)]
     assert 'href="how-to-use.html"' in index[nav_at : index.index("</nav>", nav_at)]
     # Same shell as the index page: shared stylesheet, same CSP posture.
-    assert 'href="style.css?v=0.8.0-10"' in faq
+    assert 'href="style.css?v=0.8.0-11"' in faq
     assert "Content-Security-Policy" in faq
     assert "default-src 'none'" in faq
     # Conceptual table questions are on FAQ (without unexplained CLI flags);

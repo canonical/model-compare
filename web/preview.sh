@@ -152,6 +152,9 @@ def row(model, q, inp, outp, disc, ctx, age, score):
         "quality_or_as_of": None,
         "quality_effort": "none",
         "default_effort": None,
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
         "zdr_status": "strict",
     }
 

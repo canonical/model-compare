@@ -59,6 +59,9 @@ ROW_KEYS = (
     # joins it from catalog.json).
     "quality_effort",
     "default_effort",
+    "preferred_effort",
+    "effort_basis",
+    "highest_supported",
     # data.json v4 row key (endpoint-level ZDR): the quoted endpoint's own
     # ZDR-list status, emitted on every row (null when the policy was
     # unavailable). Required, so the site's badge never has to guess.
@@ -129,6 +132,9 @@ PRECISION_LADDER = {
     "int4": -2,
 }
 QUANTIZATION_ENUM = frozenset(PRECISION_LADDER) | {"unknown"}
+GATEWAY_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
+EFFORT_BASIS_VALUES = ("measured", "unlabeled")
+PREFERRED_EFFORT_KEYS = ("preferred_effort", "effort_basis", "highest_supported")
 
 CATALOG_ENTRY_KEYS = (
     "id",
@@ -429,6 +435,15 @@ def _validate_catalog_endpoints(endpoints, label) -> None:
                 not isinstance(value, int) or isinstance(value, bool)
             ):
                 raise ValueError(f"{sub} {key} must be an integer or null")
+        if "supported_parameters" in endpoint:
+            params = endpoint["supported_parameters"]
+            if params is not None and (
+                not isinstance(params, list)
+                or any(not isinstance(param, str) or not param for param in params)
+            ):
+                raise ValueError(
+                    f"{sub} supported_parameters must be a list of non-empty strings or null"
+                )
         max_completion = endpoint.get("max_completion_tokens")
         if max_completion is not None and (
             not isinstance(max_completion, int)
@@ -513,6 +528,66 @@ def _validate_catalog_annotations(annotations, label) -> None:
             raise ValueError(f"{label} {key} must be a boolean")
 
 
+def _validate_preferred_effort_fields(
+    obj: dict, label: str, *, supported=None, mandatory: bool | None = None
+) -> None:
+    """Validate optional-when-absent preferred_effort/effort_basis/highest_supported."""
+    missing = [key for key in PREFERRED_EFFORT_KEYS if key not in obj]
+    if missing:
+        raise ValueError(f"{label} is missing keys: {', '.join(missing)}")
+    preferred = obj["preferred_effort"]
+    basis = obj["effort_basis"]
+    highest = obj["highest_supported"]
+    if preferred is not None and (
+        not isinstance(preferred, str) or preferred not in GATEWAY_EFFORTS
+    ):
+        raise ValueError(f"{label} preferred_effort must be a gateway effort or null")
+    if basis is not None and (
+        not isinstance(basis, str) or basis not in EFFORT_BASIS_VALUES
+    ):
+        raise ValueError(
+            f"{label} effort_basis must be 'measured', 'unlabeled', or null"
+        )
+    if (preferred is None) != (basis is None):
+        raise ValueError(
+            f"{label} preferred_effort and effort_basis must both be null or both be set"
+        )
+    if highest is not None and (
+        not isinstance(highest, str) or highest not in GATEWAY_EFFORTS
+    ):
+        raise ValueError(f"{label} highest_supported must be a gateway effort or null")
+    if basis == "unlabeled" and preferred == "none":
+        raise ValueError(f"{label} unlabeled preferred_effort cannot be 'none'")
+    if mandatory is True:
+        if preferred == "none":
+            raise ValueError(f"{label} mandatory reasoning cannot prefer 'none'")
+        if highest == "none":
+            raise ValueError(
+                f"{label} mandatory reasoning highest_supported cannot be 'none'"
+            )
+    if supported is not None:
+        if supported:
+            if preferred is not None and preferred not in supported:
+                raise ValueError(
+                    f"{label} preferred_effort {preferred!r} not in supported_efforts"
+                )
+            if highest is not None and highest not in supported:
+                raise ValueError(
+                    f"{label} highest_supported {highest!r} not in supported_efforts"
+                )
+        else:
+            if highest is not None:
+                raise ValueError(
+                    f"{label} highest_supported must be null when supported_efforts is empty"
+                )
+            if preferred is not None and not (
+                preferred == "none" and basis == "measured" and mandatory is not True
+            ):
+                raise ValueError(
+                    f"{label} preferred_effort requires non-empty supported_efforts or measured 'none'"
+                )
+
+
 def _validate_catalog_reasoning(reasoning, label) -> None:
     """Schema v5 reasoning block: metadata plus the measured depth records.
 
@@ -549,6 +624,13 @@ def _validate_catalog_reasoning(reasoning, label) -> None:
     ):
         raise ValueError(
             f"{label} supported_efforts must be a list of non-empty strings"
+        )
+    if any(key in reasoning for key in PREFERRED_EFFORT_KEYS):
+        _validate_preferred_effort_fields(
+            reasoning,
+            label,
+            supported=supported,
+            mandatory=reasoning["mandatory"] is True,
         )
     depths = reasoning["depths"]
     if not isinstance(depths, list):
@@ -1181,6 +1263,8 @@ def validate_catalog(document) -> None:
             raise ValueError(
                 f"schedules[{i}] openrouter quality requires quality_effort 'none'"
             )
+        if any(key in entry for key in PREFERRED_EFFORT_KEYS):
+            _validate_preferred_effort_fields(entry, f"schedules[{i}]")
         if entry["score"] is not None and not _is_score(entry["score"]):
             raise ValueError(f"schedules[{i}] score must be a score in [0, 1] or null")
         if entry["sched_detail"] is not None and not isinstance(
@@ -1504,6 +1588,9 @@ def project_schedules(catalog) -> list:
                     "quality_source": entry["quality_source"],
                     "quality_as_of": entry["quality_as_of"],
                     "quality_effort": entry["quality_effort"],
+                    "preferred_effort": entry.get("preferred_effort"),
+                    "effort_basis": entry.get("effort_basis"),
+                    "highest_supported": entry.get("highest_supported"),
                     "score": entry["score"],
                     "input_per_1m": entry["offpeak"]["input_per_1m"],
                     "output_per_1m": entry["offpeak"]["output_per_1m"],
