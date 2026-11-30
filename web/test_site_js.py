@@ -236,7 +236,7 @@ def test_site_references_the_external_assets():
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
     assert '<link rel="stylesheet" href="style.css?v=0.8.0-11" />' in html
-    assert '<script src="app.js?v=0.8.0-11" defer></script>' in html
+    assert '<script src="app.js?v=0.8.0-12" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -2924,12 +2924,12 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-11" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-12" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index
     plugin = (SITE_DIR / "plugin.html").read_text()
-    assert '<script src="plugin.js" defer></script>' in plugin
+    assert '<script src="plugin.js?v=0.8.0-11" defer></script>' in plugin
     for name in ("how-to-use.html", "faq.html"):
         assert "<script" not in (SITE_DIR / name).read_text(), name
 
@@ -3442,3 +3442,103 @@ def test_highlights_zdr_note_sits_in_the_heading():
     assert "font-size: 0.85rem" in note
     assert "font-weight: 400" in note
     assert "color: var(--muted)" in note
+
+
+def test_endpoint_rows_duplicate_dead_tag_preserves_live_baseline_marker():
+    entry = """
+    {
+      pricing: { input_per_1m: 2.0, output_per_1m: 10.0 },
+      steering: { model: 'm', provider: { order: ['p/b'], ignore: [] } },
+      endpoints: [
+        { provider_name: 'b', tag: 'p/b', quantization: 'int4',
+          pricing: { prompt: 2e-6, completion: 10e-6 }, status: -2,
+          context_length: 1000, service_tier: 'standard' },
+        { provider_name: 'b', tag: 'p/b', quantization: 'fp8',
+          pricing: { prompt: 2e-6, completion: 10e-6 }, status: 0,
+          context_length: 1000, service_tier: 'standard' }
+      ]
+    }
+    """
+    out = run_js(f"endpointRows({entry})")
+    assert [r["isBaseline"] for r in out] == [False, True]
+    assert run_js(f"baselineNote({entry})") is None
+
+
+def test_consent_preserves_all_mode_across_expert_click_and_escape_outside_dialog():
+    row = dict(MODE_ROW, model="m/all")
+    data_fix = {
+        "priorities": {"balanced": [dict(MODE_ROW, model="m/zdr")]},
+        "priorities_nonzdr": {"balanced": [row]},
+        "schedules": [],
+    }
+    out = run_js(
+        "(function () {"
+        f" data = {json.dumps(data_fix)};"
+        " document.cookie = ''; consentRejected = false; pendingMode = null;"
+        " view = 'expert'; mode = 'zdr';"
+        " setMode('all');"
+        " document.getElementById('view-expert').dispatchEvent('click');"
+        " document.getElementById('view-simple').dispatchEvent('click');"
+        " document.getElementById('cookie-ok').dispatchEvent('click');"
+        " return {"
+        "   viewCookie: readCookie('model-compare-view'),"
+        "   modeCookie: readCookie('model-compare-mode')"
+        " };"
+        "})()"
+    )
+    assert out == {"viewCookie": "simple", "modeCookie": "all"}
+
+    # Pressing Escape on document (focus outside dialog) also dismisses it.
+    esc = run_js(
+        "(function () {"
+        " document.cookie = ''; consentRejected = false; pendingMode = null;"
+        " var dlg = document.getElementById('cookie-dialog');"
+        " document.getElementById('view-simple').dispatchEvent('click');"
+        " var openBefore = !dlg.hidden;"
+        " document.dispatchEvent('keydown', { key: 'Escape' });"
+        " return { openBefore: openBefore, hiddenAfter: dlg.hidden, rejected: consentRejected };"
+        "})()"
+    )
+    assert esc == {"openBefore": True, "hiddenAfter": True, "rejected": True}
+
+
+def test_plugin_html_cache_busts_plugin_js():
+    plugin_html = (SITE_DIR / "plugin.html").read_text(encoding="utf-8")
+    assert re.search(
+        r'<script\s+src="plugin\.js\?v=[^"]+"\s+defer></script>', plugin_html
+    )
+
+
+def test_endpoint_rows_disambiguates_duplicate_live_tag_and_renders_nonpositive_ctx_dash():
+    entry = """
+    {
+      default_precision: 'fp8',
+      pricing: {
+        input_per_1m: 2.0,
+        output_per_1m: 10.0,
+        base: { input_per_1m: 2.0, output_per_1m: 10.0 }
+      },
+      steering: { model: 'm', provider: { order: ['p/b'], ignore: [] } },
+      endpoints: [
+        { provider_name: 'b', tag: 'p/b', quantization: 'int4',
+          pricing: { prompt: 1e-6, completion: 5e-6 }, status: 0,
+          context_length: 0, service_tier: 'standard' },
+        { provider_name: 'b', tag: 'p/b', quantization: 'fp8',
+          pricing: { prompt: 2e-6, completion: 10e-6 }, status: 0,
+          context_length: 1000000, service_tier: 'standard' },
+        { provider_name: 'c', tag: 'p/c', quantization: 'fp8',
+          pricing: { prompt: 3e-6, completion: 12e-6 }, status: 0,
+          context_length: -1, service_tier: 'standard' }
+      ]
+    }
+    """
+    out = run_js(f"endpointRows({entry})")
+    assert [r["isBaseline"] for r in out] == [False, True, False]
+    assert run_js(f"baselineNote({entry})") is None
+    # Non-positive context lengths (0 and -1) render "-" in endpointRow, never "0"/"-1".
+    rendered = run_js(
+        f"(function () {{ var tr = endpointRow({entry}, true);"
+        " var rows = tr.children[0].children[1].children[1].children;"
+        " return rows.map(function (r) { return r.children[5].textContent; }); })()"
+    )
+    assert rendered == ["-", "1.00M", "-"]

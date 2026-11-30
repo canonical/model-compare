@@ -94,19 +94,38 @@ def _positive_int(value) -> int | None:
 
 
 def _numeric(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _same_price(left, right) -> bool:
-    return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-12)
+    if not (_numeric(left) and _numeric(right)):
+        return False
+    try:
+        return math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
+    except OverflowError:
+        return False
 
 
 def _token_bound(value) -> int | None:
-    if not _numeric(value) or not math.isfinite(value) or value < 0:
+    if not _numeric(value) or value < 0:
         return None
     if isinstance(value, float) and not value.is_integer():
         return None
     return int(value)
+
+
+def _reject_json_constant(constant: str):
+    raise ValueError(f"non-finite JSON constant: {constant}")
+
+
+def _loads_strict(raw: bytes | str):
+    """json.loads rejecting NaN/Infinity/-Infinity constants."""
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 def _parse_above_threshold(number_text: str, suffix: str) -> int | None:
@@ -728,9 +747,10 @@ def build_rate_card(catalog: dict) -> tuple[dict, list[str]]:
 
 
 def serialize_readable(doc: dict) -> bytes:
-    return (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode(
-        "utf-8"
-    )
+    return (
+        json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        + "\n"
+    ).encode("utf-8")
 
 
 def serialize_compact(doc: dict) -> bytes:
@@ -740,6 +760,7 @@ def serialize_compact(doc: dict) -> bytes:
             separators=(",", ":"),
             sort_keys=True,
             ensure_ascii=True,
+            allow_nan=False,
         )
         + "\n"
     ).encode("utf-8")
@@ -763,16 +784,87 @@ def _provider_reasoning(
 ) -> dict | None:
     if preferred is None:
         return None
-    by_tag = {
-        ep["tag"]: ep
-        for ep in (endpoints or [])
-        if isinstance(ep, dict) and isinstance(ep.get("tag"), str)
-    }
-    reordered = sorted(
-        copied_provider["order"],
-        key=lambda tag: _endpoint_reasoning_tier(by_tag.get(tag)),
-    )
+    live_by_tag: dict[str, list[dict]] = {}
+    any_by_tag: dict[str, list[dict]] = {}
+    for ep in endpoints or []:
+        if not isinstance(ep, dict) or not isinstance(ep.get("tag"), str):
+            continue
+        tag = ep["tag"]
+        any_by_tag.setdefault(tag, []).append(ep)
+        if ep.get("status") == 0:
+            live_by_tag.setdefault(tag, []).append(ep)
+
+    def tag_tier(tag: str) -> int:
+        group = live_by_tag.get(tag) or any_by_tag.get(tag)
+        if not group:
+            return 1
+        # Multiple live rows sharing a tag: take the minimum (most capable) tier
+        # rather than letting list order overwrite a reasoning-capable endpoint.
+        return min(_endpoint_reasoning_tier(ep) for ep in group)
+
+    reordered = sorted(copied_provider["order"], key=tag_tier)
     return {**copied_provider, "order": reordered}
+
+
+def _endpoint_matches_price(endpoint: dict, price_block: dict) -> bool:
+    pricing = endpoint.get("pricing")
+    if not isinstance(pricing, dict) or not isinstance(price_block, dict):
+        return False
+    prompt = pricing.get("prompt")
+    completion = pricing.get("completion")
+    base_in = price_block.get("input_per_1m")
+    base_out = price_block.get("output_per_1m")
+    if not (
+        _numeric(prompt)
+        and _numeric(completion)
+        and _numeric(base_in)
+        and _numeric(base_out)
+    ):
+        return False
+    return _same_price(prompt * 1_000_000.0, base_in) and _same_price(
+        completion * 1_000_000.0, base_out
+    )
+
+
+def _select_baseline_endpoint(model: dict, baseline_tag: str) -> dict | None:
+    """Resolve the baseline endpoint for `baseline_tag`, disambiguating duplicates."""
+    matching = [
+        endpoint
+        for endpoint in (model.get("endpoints") or [])
+        if isinstance(endpoint, dict) and endpoint.get("tag") == baseline_tag
+    ]
+    if not matching:
+        return None
+    live = [ep for ep in matching if ep.get("status") == 0]
+    pool = live or matching
+    if len(pool) == 1:
+        return pool[0]
+    default_prec = model.get("default_precision")
+    if isinstance(default_prec, str) and default_prec in PRECISION_LADDER:
+        min_rank = PRECISION_LADDER[default_prec]
+        quant_ok = [
+            ep
+            for ep in pool
+            if isinstance(ep.get("quantization"), str)
+            and ep["quantization"] in PRECISION_LADDER
+            and PRECISION_LADDER[ep["quantization"]] >= min_rank
+        ]
+        if quant_ok:
+            pool = quant_ok
+    if len(pool) > 1:
+        pricing = model.get("pricing") or {}
+        for block in (pricing.get("base"), pricing):
+            priced = [ep for ep in pool if _endpoint_matches_price(ep, block)]
+            if priced:
+                pool = priced
+                break
+    if len(pool) > 1:
+        # Deterministic tie-break: highest precision rank, then list order.
+        return max(
+            pool,
+            key=lambda ep: PRECISION_LADDER.get(ep.get("quantization"), -999),
+        )
+    return pool[0]
 
 
 def _reasoning(model: dict) -> dict:
@@ -875,14 +967,7 @@ def build_steering(
                 "completion": base["output_per_1m"],
             },
         }
-        baseline_endpoint = next(
-            (
-                endpoint
-                for endpoint in (model.get("endpoints") or [])
-                if isinstance(endpoint, dict) and endpoint.get("tag") == order[0]
-            ),
-            None,
-        )
+        baseline_endpoint = _select_baseline_endpoint(model, order[0])
         quantization = (
             baseline_endpoint.get("quantization")
             if isinstance(baseline_endpoint, dict)
@@ -920,7 +1005,7 @@ def parse_upstream(raw: bytes | None) -> dict | None:
     if raw is None:
         return None
     try:
-        doc = json.loads(raw)
+        doc = _loads_strict(raw)
     except (ValueError, TypeError):
         return None
     if not isinstance(doc, dict) or len(doc) < MIN_UPSTREAM_ENTRIES:
@@ -941,7 +1026,7 @@ def _previous_merged(
         return None, None, None
     digest = hashlib.sha256(prev_merged_bytes).hexdigest()
     try:
-        doc = json.loads(prev_merged_bytes)
+        doc = _loads_strict(prev_merged_bytes)
     except (ValueError, TypeError):
         return None, digest, None
     if not isinstance(doc, dict):
@@ -1135,6 +1220,28 @@ def _read_json(path: str | None):
         return None
 
 
+def _read_prev_required_object(
+    path: str | None, label: str
+) -> tuple[bytes | None, dict | None]:
+    """Read an optional previous-artifact file; fail loudly if present but corrupt."""
+    if not path:
+        return None, None
+    target = Path(path)
+    if not target.exists():
+        return None, None
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"unreadable {label}: {path}: {exc}") from exc
+    try:
+        doc = _loads_strict(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{label} is not valid JSON: {path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise RuntimeError(f"{label} is not a JSON object: {path}")
+    return raw, doc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="build_litellm_artifacts.py")
     parser.add_argument("--catalog", required=True)
@@ -1157,10 +1264,13 @@ def main(argv: list[str] | None = None) -> int:
     if raw_catalog is None:
         raise RuntimeError(f"unreadable catalog: {args.catalog}")
     try:
-        catalog = json.loads(raw_catalog)
+        catalog = _loads_strict(raw_catalog)
     except ValueError as exc:
         raise RuntimeError(f"catalog is not JSON: {exc}") from exc
     validate_catalog(catalog)
+
+    prev_merged_bytes, _ = _read_prev_required_object(args.prev_merged, "prev-merged")
+    _, prev_status_doc = _read_prev_required_object(args.prev_status, "prev-status")
 
     rate_card, warnings = build_rate_card(catalog)
     rate_card_bytes = serialize_readable(rate_card)
@@ -1175,8 +1285,8 @@ def main(argv: list[str] | None = None) -> int:
         rate_card_bytes,
         upstream_status,
         upstream_bytes,
-        _read(args.prev_merged),
-        _read_json(args.prev_status),
+        prev_merged_bytes,
+        prev_status_doc,
         load_collision_overrides(args.collision_overrides),
     )
     status["upstream"]["url"] = args.upstream_url

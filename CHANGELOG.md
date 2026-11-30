@@ -5,6 +5,49 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.13] - 2026-11-30
+
+### Added
+
+- Tool version is `model-compare 0.7.13`.
+- A shared HTTPS-only HTTP helper with bounded response and gzip sizes,
+  redirect credential stripping, and a refusal to downgrade authenticated
+  requests to plaintext HTTP.
+- Hash-pinned test requirements for the publish workflow.
+
+### Changed
+
+- The publish workflow is split into least-privilege test, build, deploy and
+  report jobs. The secret-bearing build only runs on `main`.
+- `--exclude-free` is evaluated after endpoint pricing, so the quoted
+  endpoint decides whether a model is free.
+- Token tiers are normalized before pricing; published tiers always match the
+  quoted price, and malformed threshold bounds fail before the publish.
+- A corrupt previous `history.json`/LiteLLM artifact now fails the build
+  instead of silently collapsing history or removing a live map.
+- Publish output is staged atomically with umask-respecting permissions.
+
+### Fixed
+
+- HTTPS redirects can no longer downgrade ranking, ZDR or quality data to
+  HTTP, and bearer tokens are not forwarded across origins or mutating
+  redirects.
+- Truncated gzip responses, oversized bodies, and concatenated gzip members
+  now fail cleanly within bounded memory.
+- Malformed remote/cache shapes, non-finite numbers, huge integers, bad
+  timestamps and non-positive context claims no longer crash a run or emit
+  invalid `catalog.json`/`litellm.json`.
+- Unknown reasoning metadata considers all measured AA depths; non-reasoning
+  models can no longer borrow a `reasoning` row.
+- Duplicate model IDs/endpoint tags, endpoint-policy key collisions,
+  deranked fallback, and the endpoint context floor are handled
+  deterministically.
+- An empty `--discount`/`--exclude-free` pool reports a filter miss rather
+  than an endpoint-stage wipe.
+- The site preserves the consent `All` choice, keeps the live baseline
+  marker when duplicate tags exist, and no longer renders `0`/`-1` context.
+- Added cache-busting for the updated `app.js` and `plugin.js`.
+
 ## [0.7.12] - 2026-11-29
 
 ### Added

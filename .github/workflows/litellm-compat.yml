@@ -28,6 +28,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Gate the LiteLLM pin against a real LiteLLM release. The main test
       # job does not install LiteLLM, so this is the only place the loader,

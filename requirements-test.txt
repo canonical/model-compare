@@ -1,0 +1,27 @@
+# Hash-pinned test dependencies for CI (pytest and its Linux Python 3.12+ transitive deps).
+# Verified against PyPI JSON API; install with `python -m pip install --require-hashes -r requirements-test.txt`.
+
+# pytest-9.0.2-py3-none-any.whl / pytest-9.0.2.tar.gz
+pytest==9.0.2 \
+    --hash=sha256:711ffd45bf766d5264d487b917733b453d917afd2b0ad65223959f59089f875b \
+    --hash=sha256:75186651a92bd89611d1d9fc20f0b4345fd827c41ccd5c299a868a05d70edf11
+
+# iniconfig-2.1.0-py3-none-any.whl / iniconfig-2.1.0.tar.gz
+iniconfig==2.1.0 \
+    --hash=sha256:9deba5723312380e77435581c6bf4935c94cbfab9b1ed33ef8d238ea168eb760 \
+    --hash=sha256:3abbd2e30b36733fee78f9c7f7308f2d0050e88f0087fd25c2645f63c773e1c7
+
+# packaging-26.0-py3-none-any.whl / packaging-26.0.tar.gz
+packaging==26.0 \
+    --hash=sha256:b36f1fef9334a5588b4166f8bcd26a14e521f2b55e6b9de3aaa80d3ff7a37529 \
+    --hash=sha256:00243ae351a257117b6a241061796684b084ed1c516a08c48a3f7e147a9d80b4
+
+# pluggy-1.6.0-py3-none-any.whl / pluggy-1.6.0.tar.gz
+pluggy==1.6.0 \
+    --hash=sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746 \
+    --hash=sha256:7dcc130b76258d33b90f61b658791dede3486c3e6bfb003ee5c9bfb396dd22f3
+
+# pygments-2.19.2-py3-none-any.whl / pygments-2.19.2.tar.gz
+Pygments==2.19.2 \
+    --hash=sha256:86540386c03d588bb81d44bc3928634ff26449851e99741617ecb9037ee5ec0b \
+    --hash=sha256:636cb2477cec7f8952536970bc533bc43743542f70392ae026374600add5b887

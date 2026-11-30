@@ -127,6 +127,19 @@ var window = { location: { href: "http://127.0.0.1:8734/index.html" } };
 var document = {
   // cookie is a real jar below, so two preference cookies can coexist.
   activeElement: null,
+  listeners: {},
+  addEventListener: function (type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  },
+  dispatchEvent: function (type, extra) {
+    var ev = { type: type, preventDefault: function () {} };
+    if (extra) {
+      for (var k in extra) ev[k] = extra[k];
+    }
+    (this.listeners[type] || []).forEach(function (fn) {
+      fn.call(this, ev);
+    }, this);
+  },
   getElementById: function (id) {
     if (!Object.prototype.hasOwnProperty.call(stubsById, id)) {
       stubsById[id] = stubElement();

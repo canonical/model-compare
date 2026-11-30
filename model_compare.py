@@ -75,6 +75,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -136,7 +137,7 @@ QUALITY_CATALOG_CACHE = "published-catalog-v2"
 # A published catalog generated more than this many days ago is stale:
 # warn but use -- the records' as_of makes the staleness visible downstream.
 QUALITY_CATALOG_MAX_AGE_DAYS = 14
-VERSION = "0.7.12"
+VERSION = "0.7.13"
 USER_AGENT = f"model-compare/{VERSION} (https://github.com/canonical/model-compare)"
 
 # opencode expects provider-qualified model ids: openrouter/<provider/model>.
@@ -194,6 +195,39 @@ ENDPOINT_DROP_REASONS = (
 
 PAREN_RE = re.compile(r"\([^)]*\)")
 PROVIDER_PREFIX_RE = re.compile(r"^[^:\s]{1,30}:\s*")
+MODEL_ID_RE = re.compile(
+    r"^(?:[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+"
+    r"(?::[a-zA-Z0-9_.-]+)?$"
+)
+MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_GZIP_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_GZIP_MEMBERS = 64
+MAX_REDIRECT_BODY_BYTES = 64 * 1024
+_HTTP_READ_CHUNK = 65536
+# Upper bound for Unix-second listing timestamps (1e11 s ~= year 5138):
+# rejects 13-digit millisecond epochs (~1.7e12) and datetime.fromtimestamp
+# overflow values so malformed API timestamps degrade cleanly to unknown age.
+MAX_VALID_TIMESTAMP = 100_000_000_000.0
+
+
+def is_valid_model_id(model_id) -> bool:
+    """True iff model_id matches the safe provider/model[:variant] grammar."""
+    if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+        return False
+    base = model_id.split(":", 1)[0]
+    return not any(seg in (".", "..") for seg in base.split("/"))
+
+
+def _is_valid_filtered_id(model_id) -> bool:
+    """Valid id for catalog.filtered: callable model id or ~router alias."""
+    if is_valid_model_id(model_id):
+        return True
+    return (
+        isinstance(model_id, str)
+        and model_id.startswith("~")
+        and is_valid_model_id(model_id[1:])
+    )
+
 
 # Quantization precision ladder: label -> rank, highest fidelity first. The
 # ladder ordering in the design doc is authoritative: fp6 > int8 is strict,
@@ -249,7 +283,7 @@ FIRST_PARTY_ALIASES: dict[str, str] = {
 
 
 def warn(msg: str) -> None:
-    print(f"warning: {msg}", file=sys.stderr)
+    print(f"warning: {display_text(msg)}", file=sys.stderr)
 
 
 def norm_key(s: str) -> str:
@@ -328,44 +362,165 @@ def is_first_party(provider_name: str, author: str, tag: str | None = None) -> b
 _DEFAULT_PORTS = {"https": 443, "http": 80}
 
 
-class StripApiKeyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Drop API credentials when a redirect leaves the original origin.
+def _parse_url_port(parts: urllib.parse.SplitResult, url: str) -> int | None:
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise urllib.error.URLError(f"invalid port in URL {url}: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise urllib.error.URLError(f"invalid port {port} in URL {url}")
+    return port
 
-    urllib copies custom request headers onto the redirected request even
-    across hosts. The AA API key ("X-api-key") and the session-cost bearer
-    token ("Authorization") are kept only when scheme, host and effective
-    port all match -- an explicit default port counts as its scheme's
-    default -- so a cross-host redirect or an https->http downgrade never
-    carries them.
+
+def _url_origin(url: str) -> tuple[str, str | None, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = _parse_url_port(parts, url)
+    effective_port = _DEFAULT_PORTS.get(scheme) if port is None else port
+    return (scheme, parts.hostname, effective_port)
+
+
+def _require_https_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        raise urllib.error.URLError(f"refusing non-HTTPS URL: {url}")
+    _parse_url_port(parts, url)
+    return url
+
+
+class _BoundedRedirectFP:
+    """File-like wrapper capping redirect response body reads in HTTPRedirectHandler."""
+
+    def __init__(self, inner, max_bytes: int = MAX_REDIRECT_BODY_BYTES):
+        self._inner = inner
+        self._max_bytes = max_bytes
+
+    def read(self, n: int = -1) -> bytes:
+        return _read_bounded(self._inner, max_bytes=self._max_bytes)
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class StripApiKeyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS-only redirects and drop API credentials across origins.
+
+    urllib follows https->http/ftp downgrades and copies custom request
+    headers onto the redirected request even across hosts. Any redirect
+    leaving HTTPS (or using an invalid port) is refused fail-closed so
+    ranking, ZDR, pricing, and quality payloads cannot be downgraded to
+    plaintext. Within HTTPS, the AA API key ("X-api-key") and the
+    session-cost bearer token ("Authorization") are kept only when scheme,
+    host and effective port all match -- an explicit default port counts as
+    its scheme's default. Redirect bodies are bounded and sockets are closed
+    on refusal.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = urllib.parse.urlsplit(newurl)
+        if dest.scheme.lower() != "https" or not dest.hostname:
+            raise urllib.error.URLError(
+                f"refusing non-HTTPS redirect from {req.full_url} to {newurl}"
+            )
+        _parse_url_port(dest, newurl)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None:
-            old, dest = (
-                urllib.parse.urlsplit(req.full_url),
-                urllib.parse.urlsplit(new.full_url),
-            )
+            dest_new = urllib.parse.urlsplit(new.full_url)
+            if dest_new.scheme.lower() != "https" or not dest_new.hostname:
+                raise urllib.error.URLError(
+                    f"refusing non-HTTPS redirect from {req.full_url} to {new.full_url}"
+                )
             # An explicit default port is the scheme's default, not a
             # different origin: https://host:443 == https://host.
-            same_origin = (
-                old.scheme,
-                old.hostname,
-                old.port or _DEFAULT_PORTS.get(old.scheme),
-            ) == (
-                dest.scheme,
-                dest.hostname,
-                dest.port or _DEFAULT_PORTS.get(dest.scheme),
-            )
-            if not same_origin:
+            if _url_origin(req.full_url) != _url_origin(new.full_url):
                 # Request stores header names capitalize()d: "X-api-key".
                 new.remove_header("X-api-key")
                 # fetch_session_cost authenticates with a bearer token.
                 new.remove_header("Authorization")
         return new
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        bounded_fp = _BoundedRedirectFP(fp) if fp is not None else None
+        try:
+            return super().http_error_302(req, bounded_fp, code, msg, headers)
+        except Exception:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _read_bounded(resp, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    """Read an HTTP response up to max_bytes, raising ValueError if exceeded."""
+    chunks = []
+    total = 0
+    while True:
+        try:
+            chunk = resp.read(_HTTP_READ_CHUNK)
+        except TypeError:
+            # Minimal test doubles may define read(self) with no size argument.
+            data = resp.read()
+            if len(data) > max_bytes:
+                raise ValueError(f"HTTP response exceeded {max_bytes} bytes")
+            return data
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"HTTP response exceeded {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _decompress_gzip_bounded(
+    data: bytes,
+    max_bytes: int = MAX_GZIP_DECOMPRESSED_BYTES,
+    max_members: int = MAX_GZIP_MEMBERS,
+) -> bytes:
+    """Decompress gzip bytes in O(N) with ceilings on expanded size and member count."""
+    out = bytearray()
+    view = memoryview(data)
+    pos = 0
+    total_len = len(view)
+    members = 0
+    while pos < total_len:
+        members += 1
+        if members > max_members:
+            raise ValueError(f"gzip stream exceeded {max_members} members")
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        while not decomp.eof:
+            if pos >= total_len:
+                raise gzip.BadGzipFile(
+                    "Compressed file ended before the end-of-stream marker"
+                )
+            end = min(pos + _HTTP_READ_CHUNK, total_len)
+            chunk = view[pos:end]
+            budget = max_bytes - len(out) + 1
+            try:
+                piece = decomp.decompress(chunk, budget)
+            except zlib.error as exc:
+                raise gzip.BadGzipFile(str(exc)) from exc
+            out.extend(piece)
+            if len(out) > max_bytes or decomp.unconsumed_tail:
+                raise ValueError(
+                    f"decompressed HTTP response exceeded {max_bytes} bytes"
+                )
+            if decomp.eof:
+                pos = end - len(decomp.unused_data)
+            else:
+                pos = end
+    return bytes(out)
+
 
 def http_get(url: str, headers: dict | None = None, timeout: int = 30) -> bytes:
+    _require_https_url(url)
     req = urllib.request.Request(
         url,
         headers={
@@ -376,9 +531,11 @@ def http_get(url: str, headers: dict | None = None, timeout: int = 30) -> bytes:
     )
     opener = urllib.request.build_opener(StripApiKeyRedirectHandler)
     with opener.open(req, timeout=timeout) as resp:
-        data = resp.read()
+        if hasattr(resp, "geturl"):
+            _require_https_url(resp.geturl())
+        data = _read_bounded(resp, MAX_HTTP_RESPONSE_BYTES)
     if data[:2] == b"\x1f\x8b":
-        data = gzip.decompress(data)
+        data = _decompress_gzip_bounded(data, MAX_GZIP_DECOMPRESSED_BYTES)
     return data
 
 
@@ -426,9 +583,17 @@ def load_cache(name: str, ttl_seconds: float):
     try:
         with open(path) as fh:
             blob = json.load(fh)
-        if time.time() - blob["fetched_at"] <= ttl_seconds:
+        if not isinstance(blob, dict):
+            return None
+        fetched_at = blob["fetched_at"]
+        if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)):
+            return None
+        fetched_ts = float(fetched_at)
+        if not math.isfinite(fetched_ts):
+            return None
+        if time.time() - fetched_ts <= ttl_seconds:
             return blob["payload"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
     return None
 
@@ -448,10 +613,14 @@ def save_cache(name: str, payload) -> None:
             dir=os.path.dirname(path),
         )
         with os.fdopen(fd, "w") as fh:
-            json.dump({"fetched_at": time.time(), "payload": payload}, fh)
+            json.dump(
+                {"fetched_at": time.time(), "payload": payload},
+                fh,
+                allow_nan=False,
+            )
         os.replace(tmp_path, path)
         tmp_path = None
-    except OSError as exc:
+    except (OSError, ValueError, TypeError) as exc:
         warn(f"could not write cache: {exc}")
     finally:
         if tmp_path is not None:
@@ -482,9 +651,22 @@ def load_cache_expired(name: str) -> dict | None:
     try:
         with open(path) as fh:
             blob = json.load(fh)
+        if not isinstance(blob, dict):
+            return None
         return blob["payload"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
+
+
+def _sanitize_json_value(value):
+    """Replace non-finite floats with None recursively so JSON stays RFC 8259 valid."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    return value
 
 
 def parse_endpoints(payload) -> list[dict]:
@@ -494,13 +676,15 @@ def parse_endpoints(payload) -> list[dict]:
     level below the usual envelope: `data` is the model object (id, name,
     architecture, ...) and the per-provider entries live in
     `data["endpoints"]`. `pricing` keeps prompt/completion (parsed through
-    parse_price) and the raw `overrides` list -- the tiered-pricing
+    parse_price) and the sanitized `overrides` list -- the tiered-pricing
     machinery parses the entries itself. Fields beyond the verified
     per-entry shape are dropped, and the parse keeps `status` as-is (the
     caller filters). It also keeps the endpoint's own capability metadata
     (`supported_parameters`, `max_prompt_tokens`, `context_length`) so the
     baseline gate can require the quoted endpoint to support tools and the
-    requested context window, not just the model as a whole.
+    requested context window, not just the model as a whole. Non-positive
+    integer context claims are preserved so the capability gate fails closed
+    instead of treating them as unknown.
     """
     # Task 13 lesson: the first unit fixtures fed the models/find shape
     # ({"data": [entry, ...]}) -- a list directly under "data" -- so the
@@ -511,7 +695,7 @@ def parse_endpoints(payload) -> list[dict]:
     data = payload.get("data") if isinstance(payload, dict) else None
     entries = data.get("endpoints") if isinstance(data, dict) else None
     endpoints = []
-    for entry in entries or []:
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         raw = entry.get("pricing")
@@ -520,10 +704,10 @@ def parse_endpoints(payload) -> list[dict]:
         if type(max_completion) is not int or max_completion <= 0:
             max_completion = None
         max_prompt = entry.get("max_prompt_tokens")
-        if type(max_prompt) is not int or max_prompt <= 0:
+        if type(max_prompt) is not int:
             max_prompt = None
         context_length = entry.get("context_length")
-        if type(context_length) is not int or context_length <= 0:
+        if type(context_length) is not int:
             context_length = None
         params = entry.get("supported_parameters")
         if not isinstance(params, list) or not all(
@@ -550,7 +734,11 @@ def parse_endpoints(payload) -> list[dict]:
                         raw_pricing.get("input_cache_write_1h")
                     ),
                     "discount": _parse_discount(raw_pricing.get("discount")),
-                    "overrides": raw_pricing.get("overrides"),
+                    "overrides": (
+                        _sanitize_json_value(raw_pricing.get("overrides"))
+                        if isinstance(raw_pricing.get("overrides"), list)
+                        else None
+                    ),
                 },
                 "context_length": context_length,
                 "max_completion_tokens": max_completion,
@@ -578,15 +766,20 @@ def fetch_model_endpoints(model_id: str, args) -> list[dict]:
     which raises at once on 4xx and after the retries on 5xx/network
     errors -- the caller owns the fail-closed policy.
     """
+    if not is_valid_model_id(model_id):
+        raise ValueError(f"invalid model id: {model_id!r}")
     cache_name = endpoint_cache_name(model_id)
     if not args.no_cache:
         cached = load_cache(cache_name, args.cache_ttl)
         # An empty list is a real cached answer (the model has no live
         # endpoints); only a missing/corrupt cache entry is None.
-        if cached is not None:
+        if isinstance(cached, list) and all(isinstance(ep, dict) for ep in cached):
             return cached
+    encoded_id = "/".join(
+        urllib.parse.quote(segment, safe=":") for segment in model_id.split("/")
+    )
     payload = fetch_json(
-        OPENROUTER_ENDPOINTS_URL.format(id=model_id), timeout=30, retries=3
+        OPENROUTER_ENDPOINTS_URL.format(id=encoded_id), timeout=30, retries=3
     )
     endpoints = parse_endpoints(payload)
     save_cache(cache_name, endpoints)
@@ -929,9 +1122,19 @@ def endpoint_policy_allowed(
         return True
     exact = endpoint_policy.get((model_id, tag))
     provider_tag = provider_slug_from_tag(tag)
-    provider = endpoint_policy.get((base_model_id(model_id), provider_tag))
+    provider = endpoint_policy.get(("provider", base_model_id(model_id), provider_tag))
     if provider is None:
-        provider = endpoint_policy.get((model_id, provider_tag))
+        provider = endpoint_policy.get(("provider", model_id, provider_tag))
+    if provider is None and not any(
+        isinstance(k, tuple) and len(k) == 3 for k in endpoint_policy
+    ):
+        # Legacy 2-tuple-only policy dict (hand-crafted unit tests): fall back
+        # only when the lookup key differs from the exact key so endpoint-level
+        # training cannot collide with provider-wide rows in modern maps.
+        if (base_model_id(model_id), provider_tag) != (model_id, tag):
+            provider = endpoint_policy.get((base_model_id(model_id), provider_tag))
+        if provider is None and (model_id, provider_tag) != (model_id, tag):
+            provider = endpoint_policy.get((model_id, provider_tag))
     if not isinstance(exact, dict) and not isinstance(provider, dict):
         return True
 
@@ -974,9 +1177,9 @@ def _endpoint_capabilities_ok(endpoint, args) -> bool:
     Shared by baseline_eligible and the default-precision universe so a
     short-context endpoint cannot pin a precision that disqualifies every
     endpoint the run could actually use. Missing endpoint metadata falls
-    back to the model-level gate (the model already passed it). A present
-    but malformed non-positive context claim is fail-closed; a missing
-    value stays unknown and is allowed.
+    back to the model-level gate (the model already passed it). Any present
+    non-positive context claim fails closed, and both max_prompt_tokens and
+    context_length must satisfy min_context when present.
     """
     if not getattr(args, "no_require_tools", True):
         params = endpoint.get("supported_parameters")
@@ -985,14 +1188,13 @@ def _endpoint_capabilities_ok(endpoint, args) -> bool:
         ):
             return False
     min_context = getattr(args, "min_context", 0)
-    if min_context > 0:
-        limit = endpoint.get("max_prompt_tokens")
-        if not isinstance(limit, int) or limit <= 0:
-            limit = endpoint.get("context_length")
-        if isinstance(limit, int) and limit <= 0:
-            return False
-        if isinstance(limit, int) and limit < min_context:
-            return False
+    for key in ("max_prompt_tokens", "context_length"):
+        limit = endpoint.get(key)
+        if type(limit) is int:
+            if limit <= 0:
+                return False
+            if min_context > 0 and limit < min_context:
+                return False
     return True
 
 
@@ -1140,6 +1342,34 @@ def baseline_eligible(
     )
 
 
+def _finite_per_1m(value) -> bool:
+    """True iff value is a finite non-negative float whose per-1M scale is finite."""
+    return (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and value >= 0.0
+        and math.isfinite(value * 1_000_000.0)
+    )
+
+
+def _is_publishable_eff(eff, input_share: float) -> bool:
+    """True iff effective and base prices are finite, non-negative, and finite per-1M."""
+    if eff is None:
+        return False
+    if not all(
+        _finite_per_1m(eff[key])
+        for key in ("price_in", "price_out", "base_price_in", "base_price_out")
+    ):
+        return False
+    blended = input_share * (eff["price_in"] * 1_000_000.0) + (1.0 - input_share) * (
+        eff["price_out"] * 1_000_000.0
+    )
+    base_blended = input_share * (eff["base_price_in"] * 1_000_000.0) + (
+        1.0 - input_share
+    ) * (eff["base_price_out"] * 1_000_000.0)
+    return math.isfinite(blended) and math.isfinite(base_blended)
+
+
 def pick_baseline(
     endpoints: list[dict], eligible_flags: list[bool], args
 ) -> dict | None:
@@ -1156,10 +1386,11 @@ def pick_baseline(
     when a standard endpoint is cheaper: the caller explicitly asked for the
     Flex tier, and the quote must match the endpoint steering.order[0]
     pins. Publishable means the effective and base prices are all finite
-    floats -- the same bar apply_endpoint_pricing enforces before it mutates
-    a candidate, so an endpoint that only resolves a tier price over a null
-    base can never be selected and then dropped while a usable alternative
-    exists. Publishable-first therefore applies in both modes; only when no
+    floats whose per-1M values are finite -- the same bar
+    apply_endpoint_pricing enforces before it mutates a candidate, so an
+    endpoint that only resolves a tier price over a null base can never be
+    selected and then dropped while a usable alternative exists.
+    Publishable-first therefore applies in both modes; only when no
     eligible endpoint is publishable does the pre-existing cheapest-eligible
     rule (and its drop path) apply.
     """
@@ -1171,21 +1402,13 @@ def pick_baseline(
             endpoint.get("pricing"), args.min_context, args.input_share
         )
         price_in, price_out = eff["price_in"], eff["price_out"]
-        if (
-            price_in is None
-            or price_out is None
-            or price_in < 0
-            or price_out < 0
-            or not math.isfinite(price_in)
-            or not math.isfinite(price_out)
-        ):
+        if not (_finite_per_1m(price_in) and _finite_per_1m(price_out)):
             continue  # unpriceable: no executable blended price
         blended = args.input_share * price_in + (1 - args.input_share) * price_out
+        if not math.isfinite(blended) or not math.isfinite(blended * 1_000_000.0):
+            continue
         provider_name = endpoint.get("provider_name")
-        publishable = all(
-            isinstance(eff[key], float) and math.isfinite(eff[key])
-            for key in ("price_in", "price_out", "base_price_in", "base_price_out")
-        )
+        publishable = _is_publishable_eff(eff, args.input_share)
         candidates.append(
             (
                 blended,
@@ -1234,17 +1457,16 @@ def _blended_price(endpoint, args) -> float | None:
     """
     eff = effective_pricing(endpoint.get("pricing"), args.min_context, args.input_share)
     price_in, price_out = eff["price_in"], eff["price_out"]
-    if (
-        price_in is None
-        or price_out is None
-        or price_in < 0
-        or price_out < 0
-        or not math.isfinite(price_in)
-        or not math.isfinite(price_out)
-    ):
+    if not (_finite_per_1m(price_in) and _finite_per_1m(price_out)):
         return None
     blended = args.input_share * price_in + (1 - args.input_share) * price_out
-    return blended if math.isfinite(blended) and blended >= 0 else None
+    return (
+        blended
+        if math.isfinite(blended)
+        and blended >= 0
+        and math.isfinite(blended * 1_000_000.0)
+        else None
+    )
 
 
 def _flag_list(endpoints: list[dict], eligible_flags: list[bool]):
@@ -1270,10 +1492,7 @@ def _base_priceable(endpoint, args) -> bool:
     cannot be quoted or ranked ahead of one that can.
     """
     eff = effective_pricing(endpoint.get("pricing"), args.min_context, args.input_share)
-    return all(
-        isinstance(eff[key], float) and math.isfinite(eff[key]) and eff[key] >= 0
-        for key in ("base_price_in", "base_price_out")
-    )
+    return all(_finite_per_1m(eff[key]) for key in ("base_price_in", "base_price_out"))
 
 
 def NON_ELIGIBLE_UNIVERSE(
@@ -1417,13 +1636,16 @@ def build_annotations(
             eligible_prices.append(price)
     cheapest_non_eligible = min(universe_prices) if universe_prices else None
     cheapest_eligible = min(eligible_prices) if eligible_prices else None
-    price_spread = (
+    raw_spread = (
         cheapest_non_eligible / cheapest_eligible
         if cheapest_non_eligible is not None
         and cheapest_eligible is not None
         and cheapest_non_eligible > 0
         and cheapest_eligible > 0
         else None
+    )
+    price_spread = (
+        raw_spread if raw_spread is not None and math.isfinite(raw_spread) else None
     )
 
     quantized_best = None
@@ -1445,20 +1667,25 @@ def build_annotations(
             "price": price,
         }
 
+    # Inverse-square comparison is scale-invariant: normalize by the smallest
+    # positive price so r = price / scale >= 1.0, preventing ZeroDivisionError
+    # underflow on tiny prices (e.g. 1e-200) and Infinity overflow on sums.
+    non_eligible_pos = [p for p in universe_prices if p > 0]
+    eligible_pos = [p for p in eligible_prices if p > 0]
+    all_pos = non_eligible_pos + eligible_pos
+    scale = min(all_pos) if all_pos else 1.0
     non_eligible_weight = 0.0
-    for endpoint in universe:
-        price = _blended_price(endpoint, args)
-        if price is None or price <= 0:
-            continue  # skipped from BOTH sums, deterministically
-        non_eligible_weight += 1.0 / (price * price)
+    for price in non_eligible_pos:
+        ratio = price / scale
+        sq = ratio * ratio
+        if math.isfinite(sq) and sq > 0:
+            non_eligible_weight += 1.0 / sq
     eligible_weight = 0.0
-    for endpoint, eligible in _flag_list(endpoints, eligible_flags):
-        if not eligible or endpoint_service_tier(endpoint) != "standard":
-            continue
-        price = _blended_price(endpoint, args)
-        if price is None or price <= 0:
-            continue
-        eligible_weight += 1.0 / (price * price)
+    for price in eligible_pos:
+        ratio = price / scale
+        sq = ratio * ratio
+        if math.isfinite(sq) and sq > 0:
+            eligible_weight += 1.0 / sq
     risk_flag = non_eligible_weight > eligible_weight
 
     baseline_context = baseline.get("context_length") if baseline is not None else None
@@ -1549,24 +1776,35 @@ def build_steering(
     ranked_flex.sort(key=lambda row: row[:3])  # stable: final tie is list order
     ranked_standard.sort(key=lambda row: row[:3])
     unranked.sort(key=lambda row: row[:2])
-    order = (
-        [row[2] for row in ranked_flex]
-        + [row[2] for row in ranked_standard]
-        + [tag for _, tag, _ in unranked]
-    )
-    ordered_endpoints = (
-        [row[3] for row in ranked_flex]
-        + [row[3] for row in ranked_standard]
-        + [endpoint for _, _, endpoint in unranked]
-    )
-    ordered_ids = {id(endpoint) for endpoint in ordered_endpoints}
-    ignore = [
-        endpoint.get("tag")
-        for endpoint in endpoints
-        if endpoint.get("status") == 0
-        and endpoint.get("tag")
-        and id(endpoint) not in ordered_ids
-    ]
+    # Deduplicate tags across order (keeping the cheapest/first eligible
+    # occurrence) and exclude any ordered tag from ignore so duplicate live
+    # endpoint tags can never place the same tag in both order and ignore.
+    order = []
+    ordered_endpoints = []
+    ordered_tags = set()
+    for tag, endpoint in (
+        [(row[2], row[3]) for row in ranked_flex]
+        + [(row[2], row[3]) for row in ranked_standard]
+        + [(tag, endpoint) for _, tag, endpoint in unranked]
+    ):
+        if tag in ordered_tags:
+            continue
+        ordered_tags.add(tag)
+        order.append(tag)
+        ordered_endpoints.append(endpoint)
+    ignore = []
+    seen_ignored = set()
+    for endpoint in endpoints:
+        tag = endpoint.get("tag")
+        if (
+            endpoint.get("status") == 0
+            and isinstance(tag, str)
+            and tag
+            and tag not in ordered_tags
+            and tag not in seen_ignored
+        ):
+            seen_ignored.add(tag)
+            ignore.append(tag)
 
     provider = {"order": order, "ignore": ignore}
     # An unknown-quantization endpoint in `order` makes a quantizations
@@ -1786,10 +2024,20 @@ def apply_endpoint_pricing(
             for endpoint in endpoints
         ]
         baseline = pick_baseline(endpoints, eligible_flags, args)
-        if baseline is None and endpoint_policy is not None:
+        eff = (
+            effective_pricing(
+                baseline.get("pricing"), args.min_context, args.input_share
+            )
+            if baseline is not None
+            else None
+        )
+        if (
+            baseline is None or not _is_publishable_eff(eff, args.input_share)
+        ) and endpoint_policy is not None:
             # Last resort: a deranked endpoint is still callable when no
-            # non-deranked one qualified. Re-run the gate with the deranked
-            # fallback so the model keeps a baseline instead of being dropped.
+            # publishable non-deranked one qualified. Re-run the gate with the
+            # deranked fallback so the model keeps a baseline instead of being
+            # dropped.
             fallback_flags = [
                 baseline_eligible(
                     endpoint,
@@ -1805,21 +2053,21 @@ def apply_endpoint_pricing(
                 for endpoint in endpoints
             ]
             fallback = pick_baseline(endpoints, fallback_flags, args)
-            if fallback is not None:
+            fallback_eff = (
+                effective_pricing(
+                    fallback.get("pricing"), args.min_context, args.input_share
+                )
+                if fallback is not None
+                else None
+            )
+            if fallback is not None and _is_publishable_eff(
+                fallback_eff, args.input_share
+            ):
                 eligible_flags = fallback_flags
                 baseline = fallback
+                eff = fallback_eff
                 flags_allow_deranked = True
-        eff = (
-            effective_pricing(
-                baseline.get("pricing"), args.min_context, args.input_share
-            )
-            if baseline is not None
-            else None
-        )
-        if baseline is None or not all(
-            isinstance(eff[key], float) and math.isfinite(eff[key]) and eff[key] >= 0
-            for key in ("price_in", "price_out", "base_price_in", "base_price_out")
-        ):
+        if baseline is None or not _is_publishable_eff(eff, args.input_share):
             _endpoint_stage_drop(
                 extra_dropped,
                 filtered,
@@ -1831,6 +2079,24 @@ def apply_endpoint_pricing(
             )
             continue
         cand["zdr_status"] = endpoint_zdr_status(cand_id, baseline, zdr_policy)
+        # --exclude-free follows the quoted baseline endpoint, matching
+        # --discount: a paid model with a $0 featured headline stays, and a
+        # model whose live baseline is $0/$0 is dropped.
+        if (
+            getattr(args, "exclude_free", False)
+            and eff["price_in"] == 0.0
+            and eff["price_out"] == 0.0
+        ):
+            _endpoint_stage_drop(
+                extra_dropped,
+                filtered,
+                cand,
+                "free",
+                args,
+                zdr_policy=zdr_policy,
+                endpoint_policy=endpoint_policy,
+            )
+            continue
         # DISC is information about the QUOTED endpoint, not whichever
         # featured endpoint the frontend happened to return. --discount is
         # therefore applied here, after the baseline exists; no model-level
@@ -1889,7 +2155,12 @@ def apply_endpoint_pricing(
         if type(baseline_max_output) is int and baseline_max_output > 0:
             cand["max_output_tokens"] = baseline_max_output
         cand["tier_prompt_tokens"] = eff["tier_prompt_tokens"]
-        cand["tiers"] = eff["tiers"]
+        cand["tiers"] = [
+            tier
+            for tier in eff["tiers"]
+            if tier["min_prompt_tokens"] > 0
+            and (cand["context"] <= 0 or tier["min_prompt_tokens"] < cand["context"])
+        ]
         cand["schedule"] = eff["schedule"]
         cand["max_discount"] = eff["max_discount"]
         cand["tier_note"] = fmt_tier_note(eff["tier_prompt_tokens"])
@@ -1950,7 +2221,44 @@ SESSION_COST_DISPLAY_TURN_RANGE = "10-49-turns"
 # Cells naming anything else are dropped: an unknown range is dataset
 # drift, and the block must never fail the publish (design section 4.8).
 SESSION_COST_TURN_RANGES = ("1-turn", "2-9-turns", "10-49-turns", "50-plus-turns")
+
+
 SESSION_COST_ATTRIBUTION = "Data © OpenRouter, CC BY 4.0"
+
+
+def _valid_session_cost_envelope(doc) -> bool:
+    """True iff doc satisfies the published session_cost envelope contract."""
+    if not isinstance(doc, dict):
+        return False
+    for key in ("attribution", "app_slug", "as_of", "window_end_date"):
+        value = doc.get(key)
+        if not isinstance(value, str) or not value:
+            return False
+    window_days = doc.get("window_days")
+    if (
+        not isinstance(window_days, int)
+        or isinstance(window_days, bool)
+        or window_days <= 0
+    ):
+        return False
+    medians = doc.get("medians")
+    if not isinstance(medians, dict) or not medians:
+        return False
+    for model_id, cells in medians.items():
+        if not isinstance(model_id, str) or not model_id or not isinstance(cells, dict):
+            return False
+        for turn_range, median in cells.items():
+            if turn_range not in SESSION_COST_TURN_RANGES:
+                return False
+            if median is not None:
+                if not isinstance(median, (int, float)) or isinstance(median, bool):
+                    return False
+                try:
+                    if not math.isfinite(float(median)):
+                        return False
+                except OverflowError:
+                    return False
+    return True
 
 
 def strip_permaslug_date(permaslug: str) -> str:
@@ -2004,7 +2312,7 @@ def fetch_session_cost(args, models=None) -> dict | None:
         return None
     if not args.no_cache:
         cached = load_cache("session-cost-v3", args.cache_ttl)
-        if isinstance(cached, dict) and isinstance(cached.get("medians"), dict):
+        if _valid_session_cost_envelope(cached):
             return cached
     cells = []
     # The API caps limit at 500 and offset at 5000 (11 full pages max).
@@ -2546,10 +2854,19 @@ def fetch_quality_catalog(args) -> dict | None:
 def fetch_openrouter_models(args):
     if not args.no_cache:
         cached = load_cache("openrouter-models", args.cache_ttl)
-        if cached:
+        if (
+            isinstance(cached, list)
+            and cached
+            and all(isinstance(entry, dict) for entry in cached)
+        ):
             return cached, True
     payload = fetch_json(OPENROUTER_MODELS_URL, timeout=30)
-    models = payload.get("data") or []
+    raw_models = payload.get("data") if isinstance(payload, dict) else None
+    models = (
+        [entry for entry in raw_models if isinstance(entry, dict)]
+        if isinstance(raw_models, list)
+        else []
+    )
     if not models:
         raise RuntimeError("OpenRouter API returned no models")
     save_cache("openrouter-models", models)
@@ -2567,12 +2884,12 @@ FRONTEND_REASONING_CACHE = "openrouter-frontend-reasoning-v1"
 # The frontend rows' per-endpoint policy flags (is_byok_only,
 # moderation_required, is_deranked, and the provider data policy's
 # training), keyed by (model_id, provider_slug) plus provider-wide rows keyed
-# by the provider slug. Cached separately so a fully cached run keeps the
-# BYOK/moderation/deranked/training gates instead of silently dropping them.
-# v3 keys variant ids (`:free`/`:batch`) and carries provider-wide rows; v2
-# keyed only the base slug and would silently miss variant candidates, so v2
-# rows are ignored.
-FRONTEND_ENDPOINT_POLICY_CACHE = "openrouter-frontend-endpoint-policy-v3"
+# separately as ("provider", base_slug, provider_slug). Cached separately so
+# a fully cached run keeps the BYOK/moderation/deranked/training gates
+# instead of silently dropping them. v4 stores an explicit scope ("exact" or
+# "provider") per row so exact endpoint-level training never collides with
+# provider-wide entries; v3 and older rows are ignored.
+FRONTEND_ENDPOINT_POLICY_CACHE = "openrouter-frontend-endpoint-policy-v4"
 
 
 class FrontendResult(tuple):
@@ -2779,10 +3096,11 @@ def build_endpoint_policy(entries) -> dict:
         provider_tag = provider_slug_from_tag(tag)
         if provider_tag:
             # Provider-wide flags are a property of the provider, not of one
-            # variant: key them by the BASE model id so a batch-only frontend
-            # row still tells the base candidate that its provider moderates
-            # or trains. byok/deranked stay on the exact entry above.
-            provider_key = (slug, provider_tag)
+            # variant: key them in a separate ("provider", slug, provider_tag)
+            # namespace so an exact entry with tag == provider_tag (no "/")
+            # never leaks endpoint-specific training=True onto sibling variants
+            # or regions. byok/deranked stay on the exact entry above.
+            provider_key = ("provider", slug, provider_tag)
             provider = policy.setdefault(
                 provider_key,
                 {
@@ -2804,33 +3122,55 @@ def build_endpoint_policy(entries) -> dict:
 
 def _endpoint_policy_cache_rows(policy: dict) -> list:
     """Serialize the endpoint policy for the JSON cache."""
-    rows = []
-    for (model_id, tag), info in sorted(policy.items()):
-        rows.append(
-            [
-                model_id,
-                tag,
-                info.get("byok_only"),
-                info.get("moderation_required"),
-                info.get("deranked"),
-                info.get("training"),
-            ]
-        )
-    return rows
+    keyed = []
+    for key, info in policy.items():
+        if not isinstance(info, dict) or not isinstance(key, tuple):
+            continue
+        if len(key) == 3 and key[0] == "provider":
+            scope, model_id, tag = key
+        elif len(key) == 2:
+            scope = "exact"
+            model_id, tag = key
+        else:
+            continue
+        if (
+            not isinstance(model_id, str)
+            or not model_id
+            or not isinstance(tag, str)
+            or not tag
+        ):
+            continue
+        keyed.append((scope, model_id, tag, info))
+    keyed.sort(key=lambda item: item[:3])
+    return [
+        [
+            scope,
+            model_id,
+            tag,
+            info.get("byok_only"),
+            info.get("moderation_required"),
+            info.get("deranked"),
+            info.get("training"),
+        ]
+        for scope, model_id, tag, info in keyed
+    ]
 
 
 def _endpoint_policy_from_cache_rows(rows) -> dict:
-    """Rebuild the endpoint policy from the JSON cache's list-of-lists shape."""
+    """Rebuild the endpoint policy from the JSON cache's scoped list-of-lists shape."""
     policy = {}
     for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, list) or len(row) != 6:
+        if not isinstance(row, list) or len(row) != 7:
             continue
-        model_id, tag, byok, moderation, deranked, training = row
+        scope, model_id, tag, byok, moderation, deranked, training = row
+        if scope not in ("exact", "provider"):
+            continue
         if not isinstance(model_id, str) or not model_id:
             continue
         if not isinstance(tag, str) or not tag:
             continue
-        policy[(model_id, tag)] = {
+        key = (model_id, tag) if scope == "exact" else ("provider", model_id, tag)
+        policy[key] = {
             "byok_only": byok if isinstance(byok, bool) else None,
             "moderation_required": (
                 moderation if isinstance(moderation, bool) else None
@@ -2883,21 +3223,41 @@ def fetch_openrouter_frontend(args):
     aa_from_cache = False
     if not args.no_cache:
         cached = load_cache(FRONTEND_DISCOUNTS_CACHE, args.cache_ttl)
-        if cached:
-            discounts = cached
+        if (
+            isinstance(cached, dict)
+            and cached
+            and all(
+                isinstance(k, str) and k and _parse_discount(v) is not None
+                for k, v in cached.items()
+            )
+        ):
+            discounts = {k: _parse_discount(v) for k, v in cached.items()}
             cache_hits.add("discounts")
         cached = load_cache(FRONTEND_AA_CACHE, args.cache_ttl)
-        if cached:
+        if (
+            isinstance(cached, dict)
+            and cached
+            and all(
+                isinstance(k, str) and k and isinstance(v, dict)
+                for k, v in cached.items()
+            )
+        ):
             aa_by_id = cached
             aa_from_cache = True
             cache_hits.add("aa")
         cached = load_cache(FRONTEND_REASONING_CACHE, args.cache_ttl)
-        if cached:
+        if (
+            isinstance(cached, list)
+            and cached
+            and all(isinstance(entry, dict) for entry in cached)
+        ):
             frontend_models = cached
         cached = load_cache(FRONTEND_ENDPOINT_POLICY_CACHE, args.cache_ttl)
-        if cached:
-            endpoint_policy = _endpoint_policy_from_cache_rows(cached)
-            cache_hits.add("endpoint_policy")
+        if isinstance(cached, list) and cached:
+            parsed_policy = _endpoint_policy_from_cache_rows(cached)
+            if parsed_policy:
+                endpoint_policy = parsed_policy
+                cache_hits.add("endpoint_policy")
 
     if (
         not discounts
@@ -2922,21 +3282,28 @@ def fetch_openrouter_frontend(args):
                 )
         else:
             data = payload.get("data") if isinstance(payload, dict) else None
-            entries = data.get("models") if isinstance(data, dict) else None
+            raw_entries = data.get("models") if isinstance(data, dict) else None
+            entries = raw_entries if isinstance(raw_entries, list) else []
             fresh_discounts = {}
-            for entry in entries or []:
+            for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                slug = entry.get("slug") or ""
-                if not slug or slug.startswith("~"):
+                slug = entry.get("slug")
+                if not isinstance(slug, str) or not slug or slug.startswith("~"):
                     continue
-                endpoint = entry.get("endpoint") or {}
-                raw = (endpoint.get("pricing") or {}).get("discount")
-                if not isinstance(raw, (int, float)):
+                endpoint = entry.get("endpoint")
+                if not isinstance(endpoint, dict):
                     continue
-                variant = endpoint.get("variant") or ""
+                pricing = endpoint.get("pricing")
+                if not isinstance(pricing, dict):
+                    continue
+                parsed_discount = _parse_discount(pricing.get("discount"))
+                if parsed_discount is None:
+                    continue
+                raw_variant = endpoint.get("variant")
+                variant = raw_variant if isinstance(raw_variant, str) else ""
                 key = slug if variant in ("", "standard") else f"{slug}:{variant}"
-                fresh_discounts.setdefault(key, float(raw))
+                fresh_discounts.setdefault(key, parsed_discount)
             fresh_aa = build_aa_benchmarks(
                 data.get("benchmarks") if isinstance(data, dict) else None,
                 entries,
@@ -3164,13 +3531,18 @@ def parse_price(value) -> float | None:
 
 
 def parse_non_negative_price(value) -> float | None:
-    """A finite, non-negative price; malformed, negative or NaN -> None.
+    """A finite, non-negative price (finite per-1M); malformed, negative or NaN -> None.
 
     Cache rates use this fail-soft gate: a bad cache rate is ignored, never
     allowed to drop a model or poison a published artifact.
     """
     price = parse_price(value)
-    if price is None or not math.isfinite(price) or price < 0:
+    if (
+        price is None
+        or not math.isfinite(price)
+        or price < 0
+        or not math.isfinite(price * 1_000_000.0)
+    ):
         return None
     return price
 
@@ -3291,7 +3663,12 @@ def _entry_prices(entry):
             values[key] = None
             continue
         value = parse_price(entry[key])
-        if value is None or not math.isfinite(value) or value < 0:
+        if (
+            value is None
+            or not math.isfinite(value)
+            or value < 0
+            or not math.isfinite(value * 1_000_000.0)
+        ):
             return None
         values[key] = value
     for key in ("input_cache_read", "input_cache_write"):
@@ -3385,7 +3762,7 @@ def effective_pricing(pricing, prompt_tokens, input_share):
                 continue
             has_threshold = "min_prompt_tokens" in entry
             threshold = _integral(entry["min_prompt_tokens"]) if has_threshold else None
-            if has_threshold and (threshold is None or threshold < 0):
+            if has_threshold and (threshold is None or threshold <= 0):
                 if time_keys:
                     schedule_broken = True
                 continue
@@ -3486,25 +3863,16 @@ def effective_pricing(pricing, prompt_tokens, input_share):
                 max(1 - window["blended"] / peak_blended for window in schedule), 4
             )
 
-    # Token tiers (rule 8) over the (possibly frozen) base: later entries win
-    # per key in array order; a threshold equal to prompt_tokens never applies.
-    applied = None
-    current_in, current_out = base_in, base_out
+    # Token tiers (rule 8) over the (possibly frozen) base: merge duplicate
+    # thresholds with later-wins-per-key in array order, then walk thresholds
+    # in ascending order so the quoted price and published pricing.tiers agree
+    # even when the API array is unsorted; threshold == prompt_tokens never
+    # applies.
     by_threshold = {}
     for threshold, prices in tier_entries:
         tier_in, tier_out = prices["prompt"], prices["completion"]
         tier_cache_read = prices["input_cache_read"]
         tier_cache_write = prices["input_cache_write"]
-        if prompt_tokens > threshold:
-            if tier_in is not None:
-                current_in = tier_in
-            if tier_out is not None:
-                current_out = tier_out
-            if tier_cache_read is not None:
-                current_cache_read = tier_cache_read
-            if tier_cache_write is not None:
-                current_cache_write = tier_cache_write
-            applied = threshold
         slot = by_threshold.setdefault(
             threshold,
             {
@@ -3522,6 +3890,8 @@ def effective_pricing(pricing, prompt_tokens, input_share):
             slot["cache_read"] = tier_cache_read
         if tier_cache_write is not None:
             slot["cache_write"] = tier_cache_write
+    applied = None
+    current_in, current_out = base_in, base_out
     tiers = []
     running_in, running_out = base_in, base_out
     running_cache_read, running_cache_write = base_cache_read, base_cache_write
@@ -3535,6 +3905,13 @@ def effective_pricing(pricing, prompt_tokens, input_share):
             running_cache_read = slot["cache_read"]
         if slot["cache_write"] is not None:
             running_cache_write = slot["cache_write"]
+        if prompt_tokens > threshold:
+            current_in, current_out = running_in, running_out
+            current_cache_read, current_cache_write = (
+                running_cache_read,
+                running_cache_write,
+            )
+            applied = threshold
         tiers.append(
             {
                 "min_prompt_tokens": threshold,
@@ -3640,10 +4017,28 @@ def fmt_sched_detail(schedule, peak_blended):
 
 def coerce_int(value, default: int = 0) -> int:
     """Best-effort int coercion for external fields that may be str/float/None."""
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return int(num)
+
+
+def _parse_created(value) -> float:
+    """Parse a Unix-second timestamp, degrading malformed/ms/overflow values to 0.0."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        ts = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(ts) or ts <= 0.0 or ts > MAX_VALID_TIMESTAMP:
+        return 0.0
+    return ts
 
 
 def parse_iso_datetime(value):
@@ -3842,7 +4237,11 @@ def aa_api_entries(api_key: str) -> tuple[list, float | int | None]:
             else None
         )
         if isinstance(raw_version, (int, float)) and not isinstance(raw_version, bool):
-            version = raw_version
+            try:
+                if math.isfinite(float(raw_version)):
+                    version = raw_version
+            except OverflowError:
+                pass
         for item in data if isinstance(data, list) else []:
             if not isinstance(item, dict):
                 continue
@@ -3934,12 +4333,26 @@ def fetch_aa_entries(args):
         # be read. Only AA API entries are read; build_catalog rejects any
         # other source as unknown.
         cached = load_cache(AA_ENTRIES_CACHE, args.cache_ttl)
-        if isinstance(cached, dict) and cached.get("source") == "AA API v2":
+        cached_entries = cached.get("entries") if isinstance(cached, dict) else None
+        cached_version = cached.get("version") if isinstance(cached, dict) else None
+        valid_version = cached_version is None or (
+            isinstance(cached_version, (int, float))
+            and not isinstance(cached_version, bool)
+            and _finite_cost(cached_version) is not None
+        )
+        if (
+            isinstance(cached, dict)
+            and cached.get("source") == "AA API v2"
+            and isinstance(cached_entries, list)
+            and cached_entries
+            and all(isinstance(entry, dict) for entry in cached_entries)
+            and valid_version
+        ):
             return (
-                cached.get("entries", []),
+                cached_entries,
                 cached.get("source"),
                 True,
-                cached.get("version"),
+                cached_version,
             )
     api_key = args.aa_api_key or os.environ.get("AA_API_KEY")
     if not api_key:
@@ -4063,7 +4476,7 @@ def build_aa_depth_lookup(entries):
             index = float(raw_index)  # huge ints raise OverflowError
         except OverflowError:
             continue
-        if not math.isfinite(index):
+        if not math.isfinite(index) or not 0.0 <= index <= 100.0:
             continue
         seen.add(dedupe_key)
         record = {
@@ -4256,16 +4669,18 @@ def _ordered_depth_records(group):
         if not isinstance(record, dict):
             continue
         index = record.get("index")
-        if (
-            not isinstance(index, (int, float))
-            or isinstance(index, bool)
-            or not math.isfinite(index)
-        ):
+        if not isinstance(index, (int, float)) or isinstance(index, bool):
+            continue
+        try:
+            index_f = float(index)
+        except OverflowError:
+            continue
+        if not math.isfinite(index_f):
             continue
         records.append(
             {
                 "effort": record.get("effort") or effort,
-                "index": float(index),
+                "index": index_f,
                 "cost_per_task_usd": record.get("cost_per_task_usd"),
                 "source": record.get("source"),
                 "as_of": record.get("as_of"),
@@ -4474,20 +4889,23 @@ def build_aa_benchmarks(benchmarks, models=None) -> dict:
     trio came from, or None for undated keys.
     """
     valid = {}  # benchmark key -> (trio, permaslug date or "")
-    for key, node in (benchmarks or {}).items():
+    for key, node in (benchmarks if isinstance(benchmarks, dict) else {}).items():
+        if not isinstance(key, str) or not key:
+            continue
         aa = node.get("aa") if isinstance(node, dict) else None
         if not isinstance(aa, dict):
             continue
         trio = {}
         for field in AA_BENCHMARK_FIELDS:
             value = aa.get(field)
-            if (
-                isinstance(value, (int, float))
-                and not isinstance(value, bool)
-                and math.isfinite(value)
-                and 0.0 <= value <= 100.0
-            ):
-                trio[field] = float(value)
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            try:
+                num = float(value)
+            except OverflowError:
+                continue
+            if math.isfinite(num) and 0.0 <= num <= 100.0:
+                trio[field] = num
         if not trio:
             continue
         bare = strip_permaslug_date(key)
@@ -4512,16 +4930,24 @@ FRONTEND_REASONING_FIELDS = (
 def _frontend_reasoning_entries(entries):
     """Project frontend model entries to the fields reasoning metadata needs."""
     projected = []
-    for entry in entries or []:
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
-        slug = entry.get("slug") or ""
+        raw_slug = entry.get("slug")
+        slug = raw_slug if isinstance(raw_slug, str) else ""
         if slug.startswith("~"):
             continue
-        if not (slug or entry.get("permaslug")):
+        raw_permaslug = entry.get("permaslug")
+        permaslug = raw_permaslug if isinstance(raw_permaslug, str) else ""
+        if not (slug or permaslug):
             continue
         projected.append(
-            {field: entry.get(field) for field in FRONTEND_REASONING_FIELDS}
+            {
+                "slug": slug or None,
+                "permaslug": permaslug or None,
+                "supports_reasoning": entry.get("supports_reasoning"),
+                "reasoning_config": entry.get("reasoning_config"),
+            }
         )
     return projected
 
@@ -4875,17 +5301,29 @@ def select_default_depth(cand: dict, depths: dict[str, dict]) -> str | None:
     reasoning = cand.get("reasoning")
     if supported is None and isinstance(reasoning, dict):
         supported = reasoning.get("supported_efforts")
-    if supported is None:
-        selectable = None
-    elif supported:
+    if supported:
         selectable = set(supported)
+        if isinstance(reasoning, dict) and reasoning.get("mandatory") is True:
+            selectable.discard("none")
+    elif (
+        supported is None
+        or not isinstance(reasoning, dict)
+        or not _has_usable_reasoning_meta(reasoning)
+    ):
+        # Missing or unusable reasoning metadata (for example when models/find
+        # failed or omitted a new model): leave all measured records eligible
+        # instead of misclassifying the model as single-state.
+        selectable = None
+    elif reasoning.get("is_reasoning") is False:
+        # Confirmed non-reasoning model: never score from a "reasoning" row.
+        selectable = {"none"}
     else:
-        # Empty list is a single-state/token-budget model, not "all efforts
-        # allowed": only the internal reasoning state (and the off switch
-        # for a non-mandatory model) can be selected -- the same rule
-        # supports_effort applies.
+        # Empty list on a known single-state/token-budget reasoning model:
+        # only the internal reasoning state (and the off switch for a
+        # non-mandatory model) can be selected -- the same rule supports_effort
+        # applies.
         selectable = {"reasoning"}
-        if not isinstance(reasoning, dict) or reasoning.get("mandatory") is not True:
+        if reasoning.get("mandatory") is not True:
             selectable.add("none")
 
     best_effort = None
@@ -5173,14 +5611,9 @@ def resolve_quality(
 
         # Drift: only meaningful when the winner is not OpenRouter itself.
         bench = aa_by_id.get(base_model_id(cand["id"])) or {}
-        or_intelligence = bench.get("intelligence_index")
+        or_intelligence = _finite_cost(bench.get("intelligence_index"))
         reasoning = cand.get("reasoning") or {}
-        if (
-            record["source"] in ("aa", "catalog")
-            and isinstance(or_intelligence, (int, float))
-            and not isinstance(or_intelligence, bool)
-            and math.isfinite(or_intelligence)
-        ):
+        if record["source"] in ("aa", "catalog") and or_intelligence is not None:
             record["or_index"] = or_intelligence
             record["or_as_of"] = bench.get("as_of")
             # The comparable case is a non-reasoning MODEL at effort "none",
@@ -5291,25 +5724,32 @@ def build_schedules(
         or schedule_entries is not None
     )
     entries = []
-    for model in models:
-        model_id = model.get("id") or ""
-        if not model_id or model_id.startswith("~") or "/" not in model_id:
+    seen_ids: set[str] = set()
+    for model in models if isinstance(models, list) else []:
+        if not isinstance(model, dict):
             continue
+        raw_id = model.get("id")
+        model_id = raw_id if isinstance(raw_id, str) else ""
+        if not is_valid_model_id(model_id) or model_id in seen_ids:
+            continue
+        seen_ids.add(model_id)
         eff = effective_pricing(
             model.get("pricing") or {}, args.min_context, args.input_share
         )
         top_in, top_out = eff["top_price_in"], eff["top_price_out"]
-        if (
-            top_in is None
-            or top_out is None
-            or top_in < 0
-            or top_out < 0
-            or not math.isfinite(top_in)
-            or not math.isfinite(top_out)
-        ):
+        if not (_finite_per_1m(top_in) and _finite_per_1m(top_out)):
             continue  # invalid top level: not a deal worth listing
         windows = eff["schedule"]
         if eff["schedule_error"] or not windows:
+            continue
+        if any(
+            not (
+                _finite_per_1m(w["price_in"])
+                and _finite_per_1m(w["price_out"])
+                and _finite_per_1m(w["blended"])
+            )
+            for w in windows
+        ):
             continue
         peak = max(windows, key=lambda window: window["blended"])
         offpeak = min(windows, key=lambda window: window["blended"])
@@ -5488,13 +5928,14 @@ def build_schedules(
                 else:
                     quality_source = None
                     quality_as_of = None
-        name = model.get("name") or model_id
+        raw_name = model.get("name")
+        name = raw_name if isinstance(raw_name, str) and raw_name else model_id
         preferred = compute_preferred_effort(reasoning, quality, quality_effort)
         entries.append(
             {
                 "id": model_id,
                 "name": PROVIDER_PREFIX_RE.sub("", name).strip() or name,
-                "context": coerce_int(model.get("context_length"), 0),
+                "context": max(0, coerce_int(model.get("context_length"), 0)),
                 "quality": quality,
                 # Provenance for the site's QUAL tooltip (null when the
                 # quality came without any -- e.g. a bare-float test map).
@@ -5697,32 +6138,46 @@ def build_candidates(
     safety_mode = getattr(args, "safety_retention", "none")
     dropped = {}
     candidates = []
+    seen_ids: set[str] = set()
+    seen_filtered_ids: set[str] = set()
 
-    def drop(reason, model_id, name):
+    def drop(reason, model_id, name, *, list_filtered: bool = True):
         dropped[reason] = dropped.get(reason, 0) + 1
-        if filtered_out is None:
+        if filtered_out is None or not list_filtered:
             return
         # Empty/malformed ids would fail the site validator's filtered-id
         # rule, so they stay counted in dropped only.
-        if not isinstance(model_id, str) or not model_id or "/" not in model_id:
+        if not _is_valid_filtered_id(model_id) or model_id in seen_filtered_ids:
             return
-        filtered_out.append(
-            {"id": model_id, "name": name or model_id, "reasons": [reason]}
-        )
+        seen_filtered_ids.add(model_id)
+        safe_name = name if isinstance(name, str) and name else model_id
+        filtered_out.append({"id": model_id, "name": safe_name, "reasons": [reason]})
 
-    for model in models:
+    for model in models if isinstance(models, list) else []:
+        if not isinstance(model, dict):
+            drop("malformed id", "", None, list_filtered=False)
+            continue
         raw_id = model.get("id")
         model_id = raw_id if isinstance(raw_id, str) else ""
-        # ~ids are OpenRouter virtual router aliases: /endpoints returns []
-        # for them, and they are never callable model ids.
-        if "/" not in model_id or model_id.startswith("~"):
-            drop("malformed id", model_id, model.get("name"))
+        raw_name = model.get("name")
+        safe_name = raw_name if isinstance(raw_name, str) and raw_name else model_id
+        # ~ids are OpenRouter virtual router aliases and non-grammar ids
+        # (including path-traversal segments or NULs) are never callable.
+        if not is_valid_model_id(model_id):
+            drop("malformed id", model_id, safe_name)
             continue
+        if model_id in seen_ids:
+            # Duplicate catalog listing: keep first occurrence and count extra
+            # copies without emitting a duplicate filtered entry.
+            drop("malformed id", model_id, safe_name, list_filtered=False)
+            continue
+        seen_ids.add(model_id)
         context = coerce_int(model.get("context_length"), 0)
-        if context < args.min_context:
-            drop("context", model_id, model.get("name"))
+        if context < 0 or context < args.min_context:
+            drop("context", model_id, safe_name)
             continue
-        pricing = model.get("pricing") or {}
+        pricing = model.get("pricing")
+        pricing = pricing if isinstance(pricing, dict) else {}
         eff = effective_pricing(pricing, args.min_context, args.input_share)
         top_in, top_out = eff["top_price_in"], eff["top_price_out"]
         # The RAW top-level prices carry the validity drop (spec rules 1+7):
@@ -5730,20 +6185,16 @@ def build_candidates(
         # must check the top level itself. A bad override must never drop a
         # model, and effective prices inherit validity from the validated
         # base and override prices.
-        if (
-            top_in is None
-            or top_out is None
-            or top_in < 0
-            or top_out < 0
-            or not math.isfinite(top_in)
-            or not math.isfinite(top_out)
-        ):
-            drop("pricing", model_id, model.get("name"))
+        if not (_finite_per_1m(top_in) and _finite_per_1m(top_out)):
+            drop("pricing", model_id, safe_name)
             continue
         if eff["schedule_error"]:
             # No valid peak window means no deterministic base (spec rule 9):
             # schedule-only AND mixed models fail closed here.
-            drop("schedule", model_id, model.get("name"))
+            drop("schedule", model_id, safe_name)
+            continue
+        if not _is_publishable_eff(eff, args.input_share):
+            drop("pricing", model_id, safe_name)
             continue
         # The effort filter runs before the ZDR/discount gates: it is the
         # caller's explicit request, so it is the most useful drop reason
@@ -5759,21 +6210,27 @@ def build_candidates(
             supports_effort(reasoning, requested_effort)
             or requested_effort == (reasoning or {}).get("default_effort")
         ):
-            drop("reasoning effort", model_id, model.get("name"))
+            drop("reasoning effort", model_id, safe_name)
             continue
         price_in, price_out = eff["price_in"], eff["price_out"]
-        if args.exclude_free and price_in == 0 and price_out == 0:
-            drop("free", model_id, model.get("name"))
+        if args.exclude_free and model_id.endswith(":free"):
+            # Explicit :free variant listings always belong to the free tier;
+            # dropping them here avoids wasting an endpoint fetch or
+            # misclassifying them as no_baseline_eligible_endpoint. Bare
+            # $0-headline listings proceed to apply_endpoint_pricing so paid
+            # baselines survive and $0/$0 baselines drop there.
+            drop("free", model_id, safe_name)
             continue
         if not args.include_batch and model_id.endswith(":batch"):
-            drop("batch", model_id, model.get("name"))
+            drop("batch", model_id, safe_name)
             continue
-        # The frontend discount belongs to a featured endpoint, not the
-        # quote; --discount is applied after endpoint pricing.
+        # The frontend discount and headline free-ness belong to a featured
+        # endpoint, not the quote; both --discount and --exclude-free are
+        # applied after endpoint pricing.
         discount = (discounts or {}).get(model_id)
         if not args.no_zdr:
             if model_id not in (zdr_ids or set()):
-                drop("not ZDR", model_id, model.get("name"))
+                drop("not ZDR", model_id, safe_name)
                 continue
             # Listed, but its only ZDR-list endpoints may be Safety Retention
             # ones: a narrower reason than "not ZDR", because the model is in
@@ -5781,33 +6238,33 @@ def build_candidates(
             if not zdr_eligible(
                 model_id, zdr_ids, zdr_strict_ids, zdr_sr_ids, safety_mode
             ):
-                drop("safety retention", model_id, model.get("name"))
+                drop("safety retention", model_id, safe_name)
                 continue
-        modality = (model.get("architecture") or {}).get("modality") or ""
+        architecture = model.get("architecture")
+        architecture = architecture if isinstance(architecture, dict) else {}
+        raw_modality = architecture.get("modality")
+        modality = raw_modality if isinstance(raw_modality, str) else ""
         output_modality = (
             modality.split("->")[-1].strip() if "->" in modality else "text"
         )
         if output_modality != "text":
-            drop("modality", model_id, model.get("name"))
+            drop("modality", model_id, safe_name)
             continue
-        params = model.get("supported_parameters") or []
+        raw_params = model.get("supported_parameters")
+        params = raw_params if isinstance(raw_params, (list, tuple, set)) else []
         tool_calling = "tools" in params and "tool_choice" in params
         if require_tools and not tool_calling:
-            drop("tool calling", model_id, model.get("name"))
+            drop("tool calling", model_id, safe_name)
             continue
         expiry = parse_iso_datetime(model.get("expiration_date"))
         expired = bool(expiry and expiry < datetime.now(timezone.utc))
         if expired:
-            drop("expired", model_id, model.get("name"))
+            drop("expired", model_id, safe_name)
             continue
-        created = model.get("created") or 0
-        try:
-            created = float(created)
-        except (TypeError, ValueError):
-            created = 0.0
+        created = _parse_created(model.get("created"))
         age_days = max(0.0, (now - created) / 86400.0) if created > 0 else None
         if args.max_age_days and age_days is not None and age_days > args.max_age_days:
-            drop("age", model_id, model.get("name"))
+            drop("age", model_id, safe_name)
             continue
         price_in_m = price_in * 1_000_000.0
         price_out_m = price_out * 1_000_000.0
@@ -5822,15 +6279,9 @@ def build_candidates(
         )
         if type(max_output) is not int or max_output <= 0:
             max_output = None
-        architecture = model.get("architecture")
-        input_modalities = (
-            architecture.get("input_modalities")
-            if isinstance(architecture, dict)
-            else None
-        )
+        input_modalities = architecture.get("input_modalities")
         if not isinstance(input_modalities, list) or any(
-            not isinstance(modality, str) or not modality
-            for modality in input_modalities
+            not isinstance(item, str) or not item for item in input_modalities
         ):
             input_modalities = []
         cache_read_per_1m = (
@@ -5853,10 +6304,16 @@ def build_candidates(
             if eff["base_cache_write"] is not None
             else None
         )
+        bounded_tiers = [
+            tier
+            for tier in eff["tiers"]
+            if tier["min_prompt_tokens"] > 0
+            and (context <= 0 or tier["min_prompt_tokens"] < context)
+        ]
         candidates.append(
             {
                 "id": model_id,
-                "name": model.get("name") or model_id,
+                "name": safe_name,
                 "context": context,
                 "max_output_tokens": max_output,
                 "input_modalities": input_modalities,
@@ -5870,7 +6327,7 @@ def build_candidates(
                 "base_price_in": eff["base_price_in"] * 1_000_000.0,
                 "base_price_out": eff["base_price_out"] * 1_000_000.0,
                 "tier_prompt_tokens": eff["tier_prompt_tokens"],
-                "tiers": eff["tiers"],
+                "tiers": bounded_tiers,
                 "schedule": eff["schedule"],
                 "max_discount": eff["max_discount"],
                 "tier_note": fmt_tier_note(eff["tier_prompt_tokens"]),
@@ -5911,21 +6368,31 @@ def compute_scores(candidates, args, quality_by_id):
         total = sum(weights.values())
         weights = {name: value / total for name, value in weights.items()}
 
-    prices = [c["blended"] for c in candidates]
-    low = math.log10(min(prices) + 0.01)
-    high = math.log10(max(prices) + 0.01)
-    price_span = (high - low) or 1.0
+    finite_prices = [
+        c["blended"]
+        for c in candidates
+        if isinstance(c.get("blended"), (int, float))
+        and not isinstance(c.get("blended"), bool)
+        and math.isfinite(c["blended"])
+        and c["blended"] >= 0
+    ]
+    low = math.log10(min(finite_prices) + 0.01) if finite_prices else math.log10(0.01)
+    high = math.log10(max(finite_prices) + 0.01) if finite_prices else low
+    price_span = (high - low) if math.isfinite(high - low) and (high - low) > 0 else 1.0
     floor_ctx = max(args.min_context, 1000)
     cap_ctx = 4.0 * floor_ctx
     ctx_span = math.log(cap_ctx / floor_ctx) or 1.0
 
     for cand in candidates:
         price = cand["blended"]
-        if price <= 0:
+        if not isinstance(price, (int, float)) or not math.isfinite(price):
+            cand["price_score"] = 0.0
+        elif price <= 0:
             cand["price_score"] = 1.0
         else:
-            cand["price_score"] = max(
-                0.0, min(1.0, 1.0 - (math.log10(price + 0.01) - low) / price_span)
+            raw_ps = 1.0 - (math.log10(price + 0.01) - low) / price_span
+            cand["price_score"] = (
+                max(0.0, min(1.0, raw_ps)) if math.isfinite(raw_ps) else 0.0
             )
         quality = quality_by_id.get(cand["id"])
         # quality_by_id values are records {"index", "source", ...}; the
@@ -6032,9 +6499,15 @@ def fmt_age(age_days) -> str:
 
 def has_discount(value) -> bool:
     # Only discounts that survive .0% rounding count; smaller slivers and
-    # malformed (negative) values are treated as no discount everywhere:
-    # the DISC column, --json output, and the --discount filter.
-    return bool(value) and value > 0 and f"{value:.0%}" != "0%"
+    # malformed (negative/non-finite/bool) values are treated as no discount
+    # everywhere: the DISC column, --json output, and the --discount filter.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        num = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(num) and num > 0 and f"{num:.0%}" != "0%"
 
 
 def fmt_discount(value) -> str:
@@ -6153,7 +6626,8 @@ def fmt_depth(cand) -> str:
         effort = record["effort"]
         if not effort:
             return "unknown"
-        return f"{effort}*" if effort == _display_default_effort(cand) else effort
+        safe = display_text(effort)
+        return f"{safe}*" if effort == _display_default_effort(cand) else safe
     # Explicit run: the unlabeled measurement is a display-only reference,
     # so DEPTH still says unknown even though QUAL stays blank.
     return "unknown" if _has_unlabeled_aa(cand) else "-"
@@ -6303,7 +6777,7 @@ def quality_footer_note(quality_by_id, aa_index_version, unmatched):
         # Only the AA block gets the index-version prefix; a run whose first
         # (or only) source is the OpenRouter snapshot must not be mislabelled
         # as an AA index version.
-        blocks[0] = f"AA index v{aa_index_version} - {blocks[0]}"
+        blocks[0] = f"AA index v{display_text(aa_index_version)} - {blocks[0]}"
     clauses = []
     if unmatched:
         plural = "" if unmatched == 1 else "s"
@@ -6486,7 +6960,7 @@ def table_cells(cand, rank):
     if cand["quality"] is not None:
         if effort:
             # Simple view has no DEPTH column; the effort rides on QUALITY.
-            quality_cell += f" · {effort}"
+            quality_cell += f" · {display_text(effort)}"
         elif "effort" in record:
             quality_cell += " · unknown"
     elif _has_unlabeled_aa(cand):
@@ -6641,7 +7115,7 @@ def _deal_quality_cell(row: dict) -> str:
         return "-"
     effort = row.get("quality_effort")
     if effort:
-        return f"{fmt_quality(quality)} · {effort}"
+        return f"{fmt_quality(quality)} · {display_text(effort)}"
     if "quality_effort" in row:
         return f"{fmt_quality(quality)} · unknown"
     return fmt_quality(quality)
@@ -6768,12 +7242,13 @@ def print_depth_detail(top, style=None):
     headers = ["effort", "AA idx", "AA $/task", "vs default", "select"]
 
     def finite(value):
-        if (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-        ):
-            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                num = float(value)
+            except OverflowError:
+                return None
+            if math.isfinite(num):
+                return num
         return None
 
     def order(effort):
@@ -6816,6 +7291,7 @@ def print_depth_detail(top, style=None):
             record = measured.get(effort) or {}
             index = finite(record.get("index"))
             cost = finite(record.get("cost_per_task_usd"))
+            safe_effort = display_text(effort)
             if effort == "reasoning":
                 # Single-state reasoning row: the bare id is the only form.
                 select = "-"
@@ -6823,7 +7299,7 @@ def print_depth_detail(top, style=None):
                 # A non-reasoning model's bare id is the only form.
                 select = "-"
             elif effort in supported:
-                select = f"#{effort}"
+                select = f"#{safe_effort}"
             elif effort == "none" and single_state_none:
                 select = "#none"
             else:
@@ -6832,7 +7308,7 @@ def print_depth_detail(top, style=None):
             if cost and default_cost:
                 value = cost / default_cost
                 ratio = f"{value:.1f}x" if value >= 1 else f"{value:.2f}x"
-            effort_label = f"{effort}*" if effort == default else effort
+            effort_label = f"{safe_effort}*" if effort == default else safe_effort
             if effort == preferred:
                 effort_label += " →"
             rows.append(
@@ -6930,16 +7406,17 @@ def print_depth_detail(top, style=None):
             print()
         cand = block["cand"]
         pricing = f"OR ${cand['price_in']:.2f} in / ${cand['price_out']:.2f} out per 1M"
+        safe_default = display_text(block["default"]) if block["default"] else "-"
         print(
             f"#{block['rank']} {style.bold(display_text(cand['id']))}   "
             f"{style.dim(pricing)}   "
-            f"{style.dim('default:')} {block['default'] or '-'}"
+            f"{style.dim('default:')} {safe_default}"
         )
         if not block["has_table"]:
             print("   " + style.dim("no AA depth data"))
             continue
         if block["missing_default"]:
-            print(f"   AA has no {block['default']} record for this model.")
+            print(f"   AA has no {safe_default} record for this model.")
         emit_header()
         emit_rule()
         for row in block["rows"]:
@@ -7078,7 +7555,7 @@ def _json_row(cand):
 
 
 def print_json(top):
-    print(json.dumps([_json_row(cand) for cand in top], indent=2))
+    print(json.dumps([_json_row(cand) for cand in top], indent=2, allow_nan=False))
 
 
 def _enrich_filtered_entries(
@@ -7192,6 +7669,24 @@ def _enrich_filtered_entries(
     return out
 
 
+def _published_endpoints(endpoints):
+    """Copy endpoint list for catalog serialization, normalizing <=0 context to None."""
+    if not isinstance(endpoints, list):
+        return endpoints
+    out = []
+    for ep in endpoints:
+        if not isinstance(ep, dict):
+            out.append(ep)
+            continue
+        copied = dict(ep)
+        for key in ("context_length", "max_prompt_tokens"):
+            val = copied.get(key)
+            if type(val) is int and val <= 0:
+                copied[key] = None
+        out.append(copied)
+    return out
+
+
 def build_catalog(
     args,
     models,
@@ -7286,12 +7781,13 @@ def build_catalog(
     entries = []
     for cand in candidates:
         provider, _, _base = cand["id"].partition("/")
-        created = cand["created"] or 0.0
-        listed_date = (
-            datetime.fromtimestamp(created, tz=timezone.utc).date()
-            if created > 0
-            else None
-        )
+        created = _parse_created(cand.get("created"))
+        listed_date = None
+        if created > 0:
+            try:
+                listed_date = datetime.fromtimestamp(created, tz=timezone.utc).date()
+            except (OverflowError, OSError, ValueError):
+                listed_date = None
         # Round the component scores first, then derive overall from the
         # rounded values so scores.overall is exactly reproducible from the
         # document's own numbers.
@@ -7370,6 +7866,11 @@ def build_catalog(
                             ),
                         }
                         for tier in cand["tiers"]
+                        if tier["min_prompt_tokens"] > 0
+                        and (
+                            cand["context"] <= 0
+                            or tier["min_prompt_tokens"] < cand["context"]
+                        )
                     ],
                     "schedule": (
                         [
@@ -7444,7 +7945,7 @@ def build_catalog(
                 # endpoint stage (historical test paths) degrade to null --
                 # .get() with null defaults for these NEW keys only; the
                 # pre-existing keys above stay direct-indexed.
-                "endpoints": cand.get("endpoints"),
+                "endpoints": _published_endpoints(cand.get("endpoints")),
                 "default_precision": cand.get("default_precision"),
                 "advertised_pricing": cand.get("advertised_pricing"),
                 "annotations": cand.get("annotations"),
@@ -7558,7 +8059,7 @@ def build_catalog(
 
 
 def print_catalog(document):
-    print(json.dumps(document, indent=2))
+    print(json.dumps(document, indent=2, allow_nan=False))
 
 
 # --- plain-text styling -----------------------------------------------------
@@ -8340,13 +8841,19 @@ def run(args, models, or_cached) -> int:
         zdr_policy=zdr_policy,
         endpoint_policy=endpoint_policy,
     )
-    dropped.update(extra_dropped)
+    for reason, count in extra_dropped.items():
+        dropped[reason] = dropped.get(reason, 0) + count
     if not candidates:
         # When the endpoint stage wiped the pool, naming the filter knobs is
         # misleading (they passed; the drops came after) -- warn with the
-        # non-zero endpoint-stage drop counts instead.
-        counts = {r: v for r, v in extra_dropped.items() if v}
-        if counts:
+        # non-zero endpoint-stage drop counts instead. Filter drops that run
+        # post-baseline (--discount, --exclude-free) stay on the filter-miss
+        # branch.
+        counts = {
+            r: extra_dropped[r] for r in ENDPOINT_DROP_REASONS if extra_dropped.get(r)
+        }
+        post_filter_drops = any(extra_dropped.get(r) for r in ("no discount", "free"))
+        if counts and not post_filter_drops:
             bits = ", ".join(
                 f"{k}={v}"
                 for k, v in sorted(counts.items(), key=lambda item: (-item[1], item[0]))

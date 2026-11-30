@@ -104,8 +104,8 @@ rate-limited `:free` listings), and (with
 
 The baseline endpoint must also carry the capability the model advertised:
 when the endpoint's own `supported_parameters` list omits `tools` or
-`tool_choice`, it is not quoted while tools are required; when its
-`max_prompt_tokens` (or, failing that, `context_length`) is below
+`tool_choice`, it is not quoted while tools are required; when either its
+`max_prompt_tokens` or its `context_length` is non-positive or below
 `--min-context`, it cannot serve the requested prompt and is not quoted.
 Missing endpoint metadata falls back to the model-level check. The
 `max_prompt_tokens` rule is deliberately stricter than the catalog context
@@ -152,7 +152,8 @@ baseline: the zero-price "variant" rule identifies a cheap variant of a
 *paid* model, so it only applies when the model has at least one paid
 endpoint. It still passes the same ZDR, context and tool gates as any other
 model, so a non-ZDR free model normally ranks only under `--no-zdr`.
-`--exclude-free` still drops free models at the model level.
+`--exclude-free` drops models whose quoted baseline endpoint is zero-priced
+(applied post-baseline alongside `--discount`).
 
 ## Quality sources and reconciliation
 
