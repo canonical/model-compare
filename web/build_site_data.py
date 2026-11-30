@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 
 PRIORITIES = ("balanced", "price", "quality")
@@ -73,6 +74,74 @@ MODEL_ID_RE = re.compile(
     r"^(?:[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+"
     r"(?::[a-zA-Z0-9_.-]+)?$"
 )
+
+
+def is_valid_model_id(model_id) -> bool:
+    if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+        return False
+    base = model_id.split(":", 1)[0]
+    return not any(seg in (".", "..") for seg in base.split("/"))
+
+
+def _is_valid_filtered_id(model_id) -> bool:
+    if is_valid_model_id(model_id):
+        return True
+    return (
+        isinstance(model_id, str)
+        and model_id.startswith("~")
+        and is_valid_model_id(model_id[1:])
+    )
+
+
+def _reject_json_constant(constant: str):
+    raise ValueError(f"non-finite JSON constant: {constant}")
+
+
+def _load_json_strict(path: str):
+    with open(path) as fh:
+        return json.load(fh, parse_constant=_reject_json_constant)
+
+
+def _write_text_atomic(path: str, text: str) -> None:
+    """Write fully-serialized text atomically via temp file + os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    umask = os.umask(0o022)
+    os.umask(umask)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.chmod(tmp_path, 0o666 & ~umask)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _has_nonfinite_json(value) -> bool:
+    """True iff value contains any NaN/Infinity float or overflowing integer."""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, int):
+        return False
+    if isinstance(value, list):
+        return any(_has_nonfinite_json(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_nonfinite_json(v) for v in value.values())
+    return False
+
+
 # A git commit hash in short (7) to full (40) lowercase hex form -- the
 # source_revision stamp the site footer links to. Mirrors publish.py's
 # REVISION_RE (build_site_data is subprocess-isolated from publish by
@@ -271,12 +340,13 @@ def _is_score(value) -> bool:
 def _is_aa_value(value) -> bool:
     if value is None:
         return True
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0.0 <= value <= 100.0
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        num = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(num) and 0.0 <= num <= 100.0
 
 
 def _validate_rankings(rankings, model_ids) -> None:
@@ -465,6 +535,12 @@ def _validate_catalog_endpoints(endpoints, label) -> None:
                 raise ValueError(
                     f"{sub} pricing.{key} must be a non-negative number or null"
                 )
+        if "overrides" in pricing:
+            overrides = pricing["overrides"]
+            if overrides is not None and not isinstance(overrides, list):
+                raise ValueError(f"{sub} pricing.overrides must be a list or null")
+            if _has_nonfinite_json(overrides):
+                raise ValueError(f"{sub} pricing.overrides contains non-finite numbers")
 
 
 def _validate_catalog_advertised_pricing(advertised, label) -> None:
@@ -1031,15 +1107,30 @@ def validate_catalog(document) -> None:
         tiers = pricing["tiers"]
         if not isinstance(tiers, list):
             raise ValueError(f"models[{i}] pricing.tiers must be a list")
+        context_val = entry.get("context")
         previous_threshold = None
         for j, tier in enumerate(tiers):
             if not isinstance(tier, dict) or "min_prompt_tokens" not in tier:
                 raise ValueError(f"models[{i}] pricing.tiers[{j}] is incomplete")
             threshold = tier["min_prompt_tokens"]
-            if not _is_number(threshold) or threshold < 0:
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, int)
+                or threshold <= 0
+            ):
                 raise ValueError(
                     f"models[{i}] pricing.tiers[{j}] min_prompt_tokens must be "
-                    "a non-negative number"
+                    "a positive integer"
+                )
+            if (
+                isinstance(context_val, int)
+                and not isinstance(context_val, bool)
+                and context_val > 0
+                and threshold >= context_val
+            ):
+                raise ValueError(
+                    f"models[{i}] pricing.tiers[{j}] min_prompt_tokens "
+                    f"({threshold}) must be below context ({context_val})"
                 )
             _validate_price_block(tier, f"models[{i}] pricing.tiers[{j}]")
             if previous_threshold is not None and threshold <= previous_threshold:
@@ -1173,6 +1264,9 @@ def validate_catalog(document) -> None:
     model_ids = [entry["id"] for entry in models]
     if not all(isinstance(model_id, str) for model_id in model_ids):
         raise ValueError("catalog models id must be a string")
+    for i, model_id in enumerate(model_ids):
+        if not is_valid_model_id(model_id):
+            raise ValueError(f"models[{i}] id looks wrong: {model_id!r}")
     if len(set(model_ids)) != len(model_ids):
         raise ValueError("catalog models contain duplicate ids")
     _validate_rankings(document["rankings"], model_ids)
@@ -1182,6 +1276,8 @@ def validate_catalog(document) -> None:
             raise ValueError(f"filtered[{i}] is not an object")
         if not isinstance(entry.get("id"), str) or not entry["id"]:
             raise ValueError(f"filtered[{i}] has no id")
+        if not _is_valid_filtered_id(entry["id"]):
+            raise ValueError(f"filtered[{i}] id looks wrong: {entry['id']!r}")
         if not isinstance(entry.get("reasons"), list) or not entry["reasons"]:
             raise ValueError(f"filtered[{i}] has no reasons")
         present = [key for key in CATALOG_FILTERED_QUALITY_KEYS if key in entry]
@@ -1212,7 +1308,7 @@ def validate_catalog(document) -> None:
         if missing:
             raise ValueError(f"schedules[{i}] is missing keys: {', '.join(missing)}")
         model_id = entry["id"]
-        if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+        if not isinstance(model_id, str) or not is_valid_model_id(model_id):
             raise ValueError(f"schedules[{i}] id looks wrong: {model_id!r}")
         if entry["name"] is not None and not isinstance(entry["name"], str):
             raise ValueError(f"schedules[{i}] name must be a string or null")
@@ -1289,11 +1385,12 @@ HISTORY_TOP_N = 20
 
 
 def _is_number(value) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1339,6 +1436,18 @@ def _has_snapshot_shape(snap) -> bool:
             if not isinstance(row, dict) or row.get("rank") != i + 1:
                 return False
             if not isinstance(row.get("id"), str) or not row["id"]:
+                return False
+            if (
+                "quality" in row
+                and row["quality"] is not None
+                and not _is_number(row["quality"])
+            ):
+                return False
+            if (
+                "blended" in row
+                and row["blended"] is not None
+                and not _is_number(row["blended"])
+            ):
                 return False
     aa = snap.get("aa")
     if not isinstance(aa, dict) or not all(
@@ -1646,7 +1755,7 @@ def build_data(
     itself. Validated against REVISION_RE -- the site footer links straight to
     it, so arbitrary text must never reach the document. Omitted when absent.
     """
-    if not isinstance(best, str) or not MODEL_ID_RE.fullmatch(best.strip()):
+    if not isinstance(best, str) or not is_valid_model_id(best.strip()):
         raise ValueError(f"best model id looks wrong: {best!r}")
     best = best.strip()
     if revision is not None:
@@ -1691,7 +1800,9 @@ def build_data(
                 raise ValueError(f"nonzdr priority {name!r}: {exc}") from None
     # data.json rows stay lean: the producer's nested reasoning block is
     # catalog-only (the site's depth table joins it from catalog.json), so it
-    # is dropped before the rows are projected into the document.
+    # is dropped before the rows are projected into the document. steering
+    # stays passed through on v4 rows to preserve the documented v4 contract
+    # without a schema bump.
     rows_by_priority = {
         name: [
             {key: value for key, value in row.items() if key != "reasoning"}
@@ -1732,8 +1843,7 @@ def parse_priority_pair(pair):
         raise ValueError(
             f"bad --priority {pair!r} (want NAME=FILE, NAME one of {PRIORITIES})"
         )
-    with open(path) as fh:
-        rows = json.load(fh)
+    rows = _load_json_strict(path)
     return name, rows
 
 
@@ -1796,8 +1906,7 @@ def main(argv=None) -> int:
             )
             return 2
         try:
-            with open(args.validate_catalog) as fh:
-                validate_catalog(json.load(fh))
+            validate_catalog(_load_json_strict(args.validate_catalog))
         except (OSError, ValueError) as exc:
             print(f"error: invalid catalog: {exc}", file=sys.stderr)
             return 1
@@ -1811,8 +1920,7 @@ def main(argv=None) -> int:
     catalog = None
     if args.catalog_file:
         try:
-            with open(args.catalog_file) as fh:
-                catalog = json.load(fh)
+            catalog = _load_json_strict(args.catalog_file)
             validate_catalog(catalog)
         except (OSError, ValueError) as exc:
             print(f"error: invalid catalog: {exc}", file=sys.stderr)
@@ -1820,8 +1928,7 @@ def main(argv=None) -> int:
     nonzdr_catalog = None
     if args.nonzdr_catalog_file:
         try:
-            with open(args.nonzdr_catalog_file) as fh:
-                nonzdr_catalog = json.load(fh)
+            nonzdr_catalog = _load_json_strict(args.nonzdr_catalog_file)
             validate_catalog(nonzdr_catalog)
         except (OSError, ValueError) as exc:
             print(f"error: invalid nonzdr catalog: {exc}", file=sys.stderr)
@@ -1829,8 +1936,7 @@ def main(argv=None) -> int:
     highlights = None
     if args.highlights_file:
         try:
-            with open(args.highlights_file) as fh:
-                highlights = json.load(fh)
+            highlights = _load_json_strict(args.highlights_file)
             validate_highlights(highlights)
         except (OSError, ValueError) as exc:
             print(f"error: invalid highlights: {exc}", file=sys.stderr)
@@ -1875,55 +1981,97 @@ def main(argv=None) -> int:
             )
             return 1
         prev = None
-        if args.history_prev_file:
+        if args.history_prev_file and os.path.exists(args.history_prev_file):
+            # An existing previous-history file came from an HTTP 200 fetch:
+            # malformed/unreadable JSON is a state error, never a 404 first-run
+            # (silently starting fresh would wipe 10 days of live history).
             try:
-                with open(args.history_prev_file) as fh:
-                    prev = json.load(fh)
-            except (OSError, ValueError):
-                prev = None  # malformed/missing previous: start fresh
+                prev = _load_json_strict(args.history_prev_file)
+            except (OSError, ValueError) as exc:
+                print(
+                    f"error: unreadable previous history {args.history_prev_file}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not isinstance(prev, dict):
+                print(
+                    "error: previous history document is not a JSON object",
+                    file=sys.stderr,
+                )
+                return 1
+            prev_ver = prev.get("schema_version")
+            if prev_ver is not None and (
+                isinstance(prev_ver, bool)
+                or not isinstance(prev_ver, int)
+                or prev_ver <= 0
+                or prev_ver > HISTORY_SCHEMA_VERSION
+            ):
+                print(
+                    f"error: previous history schema_version is malformed: {prev_ver!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            if prev_ver in (None, HISTORY_SCHEMA_VERSION):
+                raw_snaps = prev.get("snapshots")
+                if not isinstance(raw_snaps, dict):
+                    print(
+                        "error: previous history lacks a snapshots object",
+                        file=sys.stderr,
+                    )
+                    return 1
+                today = catalog["generated_at"][:10]
+                horizon = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+                surviving = sum(
+                    1
+                    for date_key, snap in raw_snaps.items()
+                    if _is_iso_date(date_key)
+                    and date_key <= horizon
+                    and _has_snapshot_shape(snap)
+                )
+                if raw_snaps and surviving == 0:
+                    print(
+                        "error: previous history had snapshots but zero survived "
+                        "validation; refusing to overwrite history",
+                        file=sys.stderr,
+                    )
+                    return 1
         history = merge_history(prev, build_snapshot(catalog))
         try:
             validate_history(history)
         except ValueError as exc:
             print(f"error: invalid history: {exc}", file=sys.stderr)
             return 1
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    writes: list[tuple[str, str]] = []
     try:
-        with open(args.output, "w") as fh:
-            json.dump(data, fh, indent=2)
-            fh.write("\n")
-    except OSError as exc:
+        writes.append((args.output, json.dumps(data, indent=2, allow_nan=False) + "\n"))
+        if catalog is not None:
+            writes.append(
+                (
+                    os.path.join(out_dir, "catalog.json"),
+                    json.dumps(catalog, indent=2, allow_nan=False) + "\n",
+                )
+            )
+        if history is not None:
+            writes.append(
+                (
+                    os.path.join(out_dir, "history.json"),
+                    json.dumps(history, indent=2, allow_nan=False) + "\n",
+                )
+            )
+        if highlights is not None:
+            writes.append(
+                (
+                    os.path.join(out_dir, "highlights.json"),
+                    json.dumps(highlights, indent=2, allow_nan=False) + "\n",
+                )
+            )
+    except (TypeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if catalog is not None:
-        catalog_path = os.path.join(
-            os.path.dirname(os.path.abspath(args.output)), "catalog.json"
-        )
+    for path, text in writes:
         try:
-            with open(catalog_path, "w") as fh:
-                json.dump(catalog, fh, indent=2)
-                fh.write("\n")
-        except OSError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-    if history is not None:
-        history_path = os.path.join(
-            os.path.dirname(os.path.abspath(args.output)), "history.json"
-        )
-        try:
-            with open(history_path, "w") as fh:
-                json.dump(history, fh, indent=2)
-                fh.write("\n")
-        except OSError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-    if highlights is not None:
-        highlights_path = os.path.join(
-            os.path.dirname(os.path.abspath(args.output)), "highlights.json"
-        )
-        try:
-            with open(highlights_path, "w") as fh:
-                json.dump(highlights, fh, indent=2)
-                fh.write("\n")
+            _write_text_atomic(path, text)
         except OSError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

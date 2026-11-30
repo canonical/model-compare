@@ -20,6 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 # The history document version this script diffs against -- shared with
 # build_site_data.py so the catalog-v2 history restart changes both at once.
 from build_site_data import HISTORY_SCHEMA_VERSION
+from http_safety import open_https
 
 HIGHLIGHTS_SCHEMA_VERSION = 1
 SECTION_KEYS = ("week", "intelligence", "prices")
@@ -43,6 +44,9 @@ PROMPT_RULES = (
     " building up."
 )
 HIGHLIGHTS_MAX_AGE_HOURS = 24
+# Small clock-skew tolerance so a future-dated previous highlights artifact
+# cannot be reused indefinitely.
+HIGHLIGHTS_MAX_FUTURE_MINUTES = 5
 
 
 def seven_days_before(today: str) -> str:
@@ -53,7 +57,10 @@ def _num(value):
     """Return value unchanged when it is a finite non-bool number, else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(float(value)) else None
+    except OverflowError:
+        return None
 
 
 def _overall_score(entry, key):
@@ -293,23 +300,24 @@ def _post_chat(model, body, api_key):
 
     request = urllib.request.Request(
         OPENROUTER_CHAT_URL,
-        data=json.dumps(body).encode(),
+        data=json.dumps(body, allow_nan=False).encode(),
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=30) as resp:
-        return json.load(resp)
+    raw, _headers = open_https(request, timeout=30, allow_cross_origin=False)
+    return json.loads(raw)
 
 
 def _fetch_json(url):
     import urllib.request
 
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=30) as resp:
-        return json.load(resp)
+    raw, _headers = open_https(request, timeout=30, allow_cross_origin=True)
+    return json.loads(raw)
 
 
 def resolve_llm_models() -> list[str]:
@@ -327,10 +335,15 @@ def resolve_llm_models() -> list[str]:
     try:
         data = (_fetch_json(FRONTEND_MODELS_URL).get("data")) or {}
         intelligence = {}
-        for key, node in (data.get("benchmarks") or {}).items():
-            index = (node or {}).get("aa", {}).get("intelligence_index")
-            if isinstance(index, (int, float)) and not isinstance(index, bool):
-                intelligence[re.sub(r"-\d{8}$", "", key)] = float(index)
+        benchmarks = data.get("benchmarks")
+        for key, node in (benchmarks if isinstance(benchmarks, dict) else {}).items():
+            if not isinstance(key, str) or not isinstance(node, dict):
+                continue
+            aa = node.get("aa")
+            index = aa.get("intelligence_index") if isinstance(aa, dict) else None
+            val = _num(index)
+            if val is not None:
+                intelligence[re.sub(r"-\d{8}$", "", key)] = float(val)
         candidates = []
         for entry in data.get("models") or []:
             if not isinstance(entry, dict):
@@ -554,7 +567,11 @@ def main(argv=None) -> int:
         except ValueError:
             return False
         age = datetime.now(timezone.utc) - generated
-        return age < timedelta(hours=HIGHLIGHTS_MAX_AGE_HOURS)
+        return (
+            timedelta(minutes=-HIGHLIGHTS_MAX_FUTURE_MINUTES)
+            <= age
+            < timedelta(hours=HIGHLIGHTS_MAX_AGE_HOURS)
+        )
 
     if _prev_is_recent_llm():
         document = prev
@@ -572,9 +589,9 @@ def main(argv=None) -> int:
         }
     try:
         with open(args.output, "w") as fh:
-            json.dump(document, fh, indent=2)
+            json.dump(document, fh, indent=2, allow_nan=False)
             fh.write("\n")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

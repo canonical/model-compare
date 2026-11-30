@@ -16,10 +16,17 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from http_safety import open_https, require_https_url
 
 ISSUE_TITLE = "LiteLLM merged map needs attention"
 ISSUE_LABEL = "bug"
+ISSUE_MARKER = "<!-- model-compare:litellm-merge-alert -->"
+TRUSTED_AUTHORS = frozenset({"github-actions[bot]"})
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+MAX_ISSUE_PAGES = 20
 USER_AGENT = "model-compare (https://github.com/canonical/model-compare)"
 
 
@@ -163,6 +170,7 @@ def issue_body(status: dict, run_url: str) -> str:
             )
     if run_url:
         lines += ["", f"Workflow run: {run_url}"]
+    lines += ["", ISSUE_MARKER]
     return "\n".join(lines)
 
 
@@ -174,35 +182,76 @@ def _request(method: str, url: str, payload: dict | None = None):
         "X-GitHub-Api-Version": "2022-11-28",
     }
     if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(payload, allow_nan=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=30) as response:
-        raw = response.read()
+    raw, _resp_headers = open_https(request, timeout=30, allow_cross_origin=False)
     if not raw:
         return None
     return json.loads(raw)
 
 
 def _api_base() -> str:
-    return (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+    base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+    return require_https_url(base)
+
+
+def _issue_has_label(issue: dict, wanted: str) -> bool:
+    labels = issue.get("labels")
+    if not isinstance(labels, list):
+        return False
+    for label in labels:
+        if isinstance(label, str) and label == wanted:
+            return True
+        if isinstance(label, dict) and label.get("name") == wanted:
+            return True
+    return False
+
+
+def _is_alert_issue(issue: dict) -> bool:
+    """True iff issue is the authentic bot/maintainer-owned LiteLLM alert issue.
+
+    Requires exact title and alert label plus a trusted author. Newly opened
+    issues carry ISSUE_MARKER; pre-existing issues authored directly by the
+    automation bot (github-actions[bot]) are still matched without the marker
+    so upgrading never orphans an open alert while preventing title squatting
+    by external accounts.
+    """
+    if not isinstance(issue, dict) or "pull_request" in issue:
+        return False
+    if issue.get("title") != ISSUE_TITLE:
+        return False
+    if not _issue_has_label(issue, ISSUE_LABEL):
+        return False
+    user = issue.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    association = issue.get("author_association")
+    body = issue.get("body")
+    has_marker = isinstance(body, str) and ISSUE_MARKER in body
+    if login in TRUSTED_AUTHORS:
+        return True
+    return association in TRUSTED_ASSOCIATIONS and has_marker
 
 
 def find_open_issue(repo: str) -> dict | None:
-    url = f"{_api_base()}/repos/{repo}/issues?state=open&per_page=100"
-    issues = _request("GET", url)
-    if not isinstance(issues, list):
-        return None
-    for issue in issues:
-        if not isinstance(issue, dict):
-            continue
-        if "pull_request" in issue:
-            continue
-        if issue.get("title") == ISSUE_TITLE:
-            return issue
+    base = _api_base()
+    label = urllib.parse.quote(ISSUE_LABEL, safe="")
+    for page in range(1, MAX_ISSUE_PAGES + 1):
+        url = (
+            f"{base}/repos/{repo}/issues?state=open&labels={label}"
+            f"&per_page=100&page={page}"
+        )
+        issues = _request("GET", url)
+        if not isinstance(issues, list) or not issues:
+            return None
+        for issue in issues:
+            if _is_alert_issue(issue):
+                return issue
+        if len(issues) < 100:
+            return None
     return None
 
 
@@ -274,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         urllib.error.URLError,
         http.client.HTTPException,
         OSError,
+        EOFError,
         ValueError,
     ) as exc:
         print(f"report: warning: GitHub API failed: {exc}", file=sys.stderr)

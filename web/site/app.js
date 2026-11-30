@@ -774,6 +774,20 @@
       // providers), which would otherwise clear the marker. Older entries
       // without steering fall back to the price scalars -- if more than one
       // matches, the marker is withheld: ambiguous beats wrong.
+      var PRECISION_LADDER = {
+        fp32: 4,
+        bf16: 3,
+        fp16: 3,
+        fp8: 2,
+        mxfp8: 2,
+        fp6: 1,
+        int8: 0,
+        fp4: -1,
+        mxfp4: -1,
+        nvfp4: -1,
+        int4: -2,
+      };
+
       function endpointRows(entry) {
         if (!entry || !Array.isArray(entry.endpoints)) return [];
         var base = entry.pricing || {};
@@ -785,6 +799,17 @@
           typeof base.output_per_1m === "number" && isFinite(base.output_per_1m)
             ? base.output_per_1m
             : null;
+        var baseTier = base.base || {};
+        var tierBaseIn =
+          typeof baseTier.input_per_1m === "number" &&
+          isFinite(baseTier.input_per_1m)
+            ? baseTier.input_per_1m
+            : null;
+        var tierBaseOut =
+          typeof baseTier.output_per_1m === "number" &&
+          isFinite(baseTier.output_per_1m)
+            ? baseTier.output_per_1m
+            : null;
         var order =
           entry.steering &&
           entry.steering.provider &&
@@ -792,7 +817,8 @@
         var baselineTag =
           Array.isArray(order) && typeof order[0] === "string" ? order[0] : null;
         var matches = 0;
-        var rows = entry.endpoints.map(function (endpoint) {
+        var matchedIndices = [];
+        var rows = entry.endpoints.map(function (endpoint, index) {
           var pricing = endpoint.pricing || {};
           var prompt =
             typeof pricing.prompt === "number" && isFinite(pricing.prompt)
@@ -804,7 +830,8 @@
               : null;
           var isBaseline = false;
           if (baselineTag !== null) {
-            isBaseline = endpoint.tag === baselineTag;
+            isBaseline =
+              endpoint.tag === baselineTag && endpoint.status === 0;
           } else if (
             prompt !== null &&
             completion !== null &&
@@ -815,7 +842,10 @@
           ) {
             isBaseline = true;
           }
-          if (isBaseline) matches += 1;
+          if (isBaseline) {
+            matches += 1;
+            matchedIndices.push(index);
+          }
           return {
             provider: endpoint.provider_name || "unknown",
             badge: endpoint.quantization || "unknown",
@@ -835,7 +865,61 @@
             isBaseline: isBaseline,
           };
         });
-        if (matches > 1) {
+        if (matches > 1 && baselineTag !== null) {
+          // Disambiguate duplicate live rows sharing baselineTag using
+          // default_precision and baseline pricing before giving up.
+          var narrowed = matchedIndices.slice();
+          var defPrec = entry.default_precision;
+          if (
+            typeof defPrec === "string" &&
+            Object.prototype.hasOwnProperty.call(PRECISION_LADDER, defPrec)
+          ) {
+            var minRank = PRECISION_LADDER[defPrec];
+            var byQuant = narrowed.filter(function (idx) {
+              var q = entry.endpoints[idx].quantization;
+              return (
+                typeof q === "string" &&
+                Object.prototype.hasOwnProperty.call(PRECISION_LADDER, q) &&
+                PRECISION_LADDER[q] >= minRank
+              );
+            });
+            if (byQuant.length > 0) narrowed = byQuant;
+          }
+          if (narrowed.length > 1) {
+            var pricePairs = [];
+            if (tierBaseIn !== null && tierBaseOut !== null) {
+              pricePairs.push([tierBaseIn, tierBaseOut]);
+            }
+            if (baseIn !== null && baseOut !== null) {
+              pricePairs.push([baseIn, baseOut]);
+            }
+            for (var p = 0; p < pricePairs.length; p++) {
+              var targetIn = pricePairs[p][0];
+              var targetOut = pricePairs[p][1];
+              var byPrice = narrowed.filter(function (idx) {
+                var pr = entry.endpoints[idx].pricing || {};
+                return (
+                  typeof pr.prompt === "number" &&
+                  isFinite(pr.prompt) &&
+                  typeof pr.completion === "number" &&
+                  isFinite(pr.completion) &&
+                  Math.abs(pr.prompt * 1e6 - targetIn) < 1e-6 &&
+                  Math.abs(pr.completion * 1e6 - targetOut) < 1e-6
+                );
+              });
+              if (byPrice.length > 0) {
+                narrowed = byPrice;
+                break;
+              }
+            }
+          }
+          rows.forEach(function (r) {
+            r.isBaseline = false;
+          });
+          if (narrowed.length === 1) {
+            rows[narrowed[0]].isBaseline = true;
+          }
+        } else if (matches > 1) {
           rows.forEach(function (r) {
             r.isBaseline = false;
           });
@@ -1106,7 +1190,9 @@
             er.priceIn,
             er.priceOut,
             er.status,
-            er.context === null || er.context === undefined
+            typeof er.context !== "number" ||
+            !isFinite(er.context) ||
+            er.context <= 0
               ? "-"
               : fmtContext(er.context),
             er.tier,
@@ -1753,7 +1839,7 @@
           .getElementById("cookie-ok")
           .addEventListener("click", function () {
             writeViewCookie();
-            if (pendingMode) {
+            if (pendingMode || mode !== "zdr") {
               writeModeCookie();
               pendingMode = null;
             }
@@ -1766,14 +1852,20 @@
             consentRejected = true;
             closeConsentDialog();
           });
+        function onConsentEscape(ev) {
+          if (ev.key !== "Escape") return;
+          var dlg = document.getElementById("cookie-dialog");
+          if (!dlg || dlg.hidden) return;
+          // A dismissal is not a consent: same contract as Reject.
+          consentRejected = true;
+          closeConsentDialog();
+        }
         document
           .getElementById("cookie-dialog")
-          .addEventListener("keydown", function (ev) {
-            if (ev.key !== "Escape") return;
-            // A dismissal is not a consent: same contract as Reject.
-            consentRejected = true;
-            closeConsentDialog();
-          });
+          .addEventListener("keydown", onConsentEscape);
+        if (document.addEventListener) {
+          document.addEventListener("keydown", onConsentEscape);
+        }
 
         document
           .getElementById("expand-main")
@@ -1828,6 +1920,13 @@
         // catalog.json is a separate artifact: a failure must never block
         // the data.json table (degraded mode), just surface a one-line
         // notice and leave the per-model disclosure empty.
+        // Tradeoff / TODO(lazy-catalog): catalog.json stays eager on initial
+        // ZDR load because initial render() and renderDeals() read
+        // entry.annotations.baseline_context_below_catalog + baseline endpoint
+        // context for CTX caveats (fmtCtxCaveat) and entry.reasoning.aa_unlabeled
+        // for QUAL tooltips / "- · unknown" badges. Making catalog.json lazy
+        // without first adding those slim summary fields to data.json (schema
+        // bump) or a slim detail index would degrade initial CTX/QUAL tooltips.
         fetch("catalog.json", { cache: "no-cache" })
           .then(function (r) {
             if (!r.ok) throw new Error("HTTP " + r.status);

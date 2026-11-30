@@ -131,3 +131,17 @@ def test_preview_fetches_companion_json_artifacts_when_live_succeeds(tmp_path):
         "catalog-nonzdr.json",
     ):
         assert f"$LIVE_URL/{artifact}" in text, artifact
+
+
+def test_preview_binds_loopback_and_rejects_out_of_range_ports():
+    text = SCRIPT.read_text()
+    assert "--bind 127.0.0.1" in text
+    for bad_port in ("0", "00000", "65536", "99999", "18446744073709551696"):
+        proc = subprocess.run(
+            [str(SCRIPT), "--port", bad_port],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode == 2
+        assert "between 1 and 65535" in proc.stderr

@@ -52,7 +52,11 @@ while [ $# -gt 0 ]; do
 	--port)
 		[ $# -ge 2 ] || die_usage "--port requires a value"
 		case "$2" in '' | *[!0-9]*) die_usage "--port wants a number, got '$2'" ;; esac
-		PORT="$2"
+		port_num="${2#"${2%%[!0]*}"}"
+		if [ -z "$port_num" ] || [ "${#port_num}" -gt 5 ] || [ "$port_num" -gt 65535 ]; then
+			die_usage "--port must be between 1 and 65535, got '$2'"
+		fi
+		PORT="$port_num"
 		shift 2
 		;;
 	--build)
@@ -204,7 +208,7 @@ PY
 		"$PREVIEW_DIR/data.json" >"$PREVIEW_DIR/best.txt"
 fi
 
-python3 -m http.server "$PORT" --directory "$PREVIEW_DIR" >/dev/null 2>&1 &
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$PREVIEW_DIR" >/dev/null 2>&1 &
 SRV_PID=$!
 
 probe() {

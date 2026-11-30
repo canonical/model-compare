@@ -436,7 +436,7 @@ def test_build_site_removes_stale_merged_map(tmp_path, monkeypatch):
 
 
 def test_build_site_fails_loudly(tmp_path, monkeypatch):
-    def boom(cmd, cwd=None, stdout=None, check=True):
+    def boom(cmd, cwd=None, stdout=None, check=True, **kwargs):
         raise subprocess.CalledProcessError(1, cmd)
 
     monkeypatch.setattr(publish.subprocess, "run", boom)
@@ -985,12 +985,28 @@ def test_check_litellm_rejects_frozen_hash_mismatch(tmp_path):
 def test_publish_workflow_has_litellm_reporting():
     repo = Path(__file__).resolve().parent.parent
     text = (repo / ".github" / "workflows" / "publish.yml").read_text()
+    assert "permissions: {}" in text
+    assert "persist-credentials: false" in text
+    assert "--require-hashes -r requirements-test.txt" in text
     assert "issues: write" in text
     assert "retention-days: 1" in text
     assert "report_litellm_merge.py" in text
     assert "if: always()" in text
-    assert "steps.deployment.outcome" in text
+    assert "needs.deploy.result" in text
     assert "--allow-close" in text
+    # Least-privilege job isolation: test/build/deploy/report are separate jobs
+    # and the secret-bearing build job neither installs pytest nor holds
+    # issues: write or pages: write.
+    build_section = text[text.index("  build:\n") : text.index("  deploy:\n")]
+    assert "if: github.ref == 'refs/heads/main'" in build_section
+    assert "pip install" not in build_section
+    assert "issues: write" not in build_section
+    assert "pages: write" not in build_section
+    assert "AA_API_KEY" in build_section
+    test_section = text[text.index("  test:\n") : text.index("  build:\n")]
+    assert "AA_API_KEY" not in test_section
+    assert "OPENROUTER_API_KEY" not in test_section
+    assert "issues: write" not in test_section
 
 
 def test_publish_copies_the_faq_page(tmp_path, monkeypatch):
@@ -1569,3 +1585,193 @@ def test_preview_fallback_quality_effort_is_known():
     )
     assert '"quality_source": "openrouter"' in script
     assert '"quality_effort": "none"' in script
+
+
+def test_build_site_isolates_xdg_cache_and_cleans_stale_output_files(
+    tmp_path, monkeypatch
+):
+    seen_envs = []
+
+    def tracking_run(cmd, cwd=None, stdout=None, check=True, **kwargs):
+        if Path(cmd[1]).name == "model_compare.py":
+            seen_envs.append(kwargs.get("env", {}).get("XDG_CACHE_HOME"))
+        return base_run(cmd, cwd=cwd, stdout=stdout, check=check, **kwargs)
+
+    calls = []
+    base_run = _fake_run(calls)
+    monkeypatch.setattr(publish.subprocess, "run", tracking_run)
+    monkeypatch.setattr(publish, "fetch_prev", lambda url: None)
+    out = tmp_path / "site"
+    out.mkdir()
+    stale = out / "stale-old-page.html"
+    stale.write_text("stale")
+    publish.build_site(out)
+    assert not stale.exists()
+    assert seen_envs and all(p is not None for p in seen_envs)
+    assert (
+        len(set(seen_envs)) == 1
+    )  # all 9 invocations share one isolated scratch cache
+
+
+def test_build_site_aborts_on_corrupt_http_200_prev_artifact(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(publish.subprocess, "run", _fake_run(calls))
+    monkeypatch.setattr(
+        publish,
+        "fetch_prev",
+        lambda url: (
+            b"<html>maintenance</html>" if url == publish.PREV_HISTORY_URL else None
+        ),
+    )
+    out = tmp_path / "site"
+    with pytest.raises(RuntimeError, match="history-prev.json is not JSON"):
+        publish.build_site(out)
+    assert not out.exists()
+
+
+def test_fetch_prev_rejects_non_https_url_and_oversized_response(monkeypatch):
+    with pytest.raises(RuntimeError, match="non-HTTPS URL"):
+        publish.fetch_prev("http://model-compare.dev/history.json", attempts=1)
+    monkeypatch.setattr(publish, "MAX_HTTP_RESPONSE_BYTES", 16)
+
+    class BigResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def geturl(self):
+            return "https://model-compare.dev/history.json"
+
+        def read(self, n=-1):
+            return b"x" * 32
+
+    monkeypatch.setattr(publish, "_open_prev", lambda req, timeout: BigResp())
+    with pytest.raises(RuntimeError, match="exceeded 16 bytes"):
+        publish.fetch_prev("https://model-compare.dev/history.json", attempts=1)
+
+
+def test_fetch_prev_retries_truncated_gzip_and_rejects_many_members(monkeypatch):
+    import gzip as _gzip
+    import io
+    import http_safety
+
+    truncated = _gzip.compress(b'{"snapshots": {}}')[:-4]
+    attempts = []
+
+    class TruncGzipResp:
+        def __init__(self):
+            self._bio = io.BytesIO(truncated)
+
+        def __enter__(self):
+            attempts.append(1)
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def geturl(self):
+            return "https://model-compare.dev/history.json"
+
+        def read(self, n=-1):
+            return self._bio.read(n)
+
+    monkeypatch.setattr(publish, "_open_prev", lambda req, timeout: TruncGzipResp())
+    monkeypatch.setattr(publish.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="end-of-stream"):
+        publish.fetch_prev("https://model-compare.dev/history.json", attempts=2)
+    assert len(attempts) == 2  # retried cleanly rather than raising raw EOFError
+
+    # Many concatenated empty gzip members are capped in O(N).
+    many_empty = _gzip.compress(b"") * (http_safety.MAX_GZIP_MEMBERS + 50)
+    with pytest.raises(ValueError, match="exceeded .* members"):
+        http_safety.decompress_gzip_bounded(many_empty)
+
+
+def test_http_safety_redirect_fp_close_bounded_body_and_ports():
+    import urllib.error
+    import urllib.request
+    import http_safety
+
+    class FakeFP:
+        def __init__(self, body=b""):
+            self._buf = body
+            self._pos = 0
+            self.closed = False
+
+        def read(self, n=-1):
+            if self._pos >= len(self._buf):
+                return b""
+            end = len(self._buf) if n < 0 else self._pos + n
+            chunk = self._buf[self._pos : end]
+            self._pos = end
+            return chunk
+
+        def close(self):
+            self.closed = True
+
+    handler = http_safety.HTTPSRedirectHandler(allow_cross_origin=False)
+    req = urllib.request.Request("https://api.example.test/a")
+    fp1 = FakeFP(b"body")
+    with pytest.raises(urllib.error.URLError):
+        handler.http_error_302(
+            req, fp1, 302, "Found", {"location": "https://evil.example.test/b"}
+        )
+    assert fp1.closed is True
+
+    fp2 = FakeFP(b"z" * (http_safety.MAX_REDIRECT_BODY_BYTES + 100))
+    handler.parent = type("P", (), {"open": lambda self, r, timeout=None: None})()
+    with pytest.raises(ValueError, match="exceeded"):
+        handler.http_error_302(
+            req, fp2, 302, "Found", {"location": "https://api.example.test/b"}
+        )
+    assert fp2.closed is True
+
+    for bad in (
+        "https://api.example.test:0/x",
+        "https://api.example.test:99999/x",
+        "https://api.example.test:notaport/x",
+    ):
+        with pytest.raises(urllib.error.URLError, match="invalid port"):
+            http_safety.require_https_url(bad)
+        with pytest.raises(urllib.error.URLError, match="invalid port"):
+            http_safety._origin(bad)
+
+
+def test_commit_staged_artifacts_permissions_symlinks_and_preserves_subdirs(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "a.txt").write_text("new-a")
+    (scratch / "b.txt").write_text("new-b")
+
+    # Fresh directory uses umask-respecting modes (never 0o700/0o600 under standard umask).
+    umask = publish._current_umask()
+    fresh = tmp_path / "fresh"
+    publish._commit_staged_artifacts(scratch, fresh, ("a.txt", "b.txt"))
+    assert (fresh.stat().st_mode & 0o777) == (0o777 & ~umask)
+    assert ((fresh / "a.txt").stat().st_mode & 0o777) == (0o666 & ~umask)
+
+    # Broken and live symlinks are refused fail-closed.
+    broken_link = tmp_path / "broken-site"
+    broken_link.symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(RuntimeError, match="symlink"):
+        publish._commit_staged_artifacts(scratch, broken_link, ("a.txt",))
+
+    live_link = tmp_path / "live-site"
+    live_link.symlink_to(fresh)
+    with pytest.raises(RuntimeError, match="symlink"):
+        publish._commit_staged_artifacts(scratch, live_link, ("a.txt",))
+
+    # Existing directory removes stale regular files, preserves arbitrary subdirs,
+    # and applies umask-respecting file permissions.
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    (existing / "stale.txt").write_text("old")
+    keep_dir = existing / "keep-subdir"
+    keep_dir.mkdir()
+    (keep_dir / "nested.txt").write_text("untouched")
+    publish._commit_staged_artifacts(scratch, existing, ("a.txt", "b.txt"))
+    assert not (existing / "stale.txt").exists()
+    assert (keep_dir / "nested.txt").read_text() == "untouched"
+    assert ((existing / "a.txt").stat().st_mode & 0o777) == (0o666 & ~umask)

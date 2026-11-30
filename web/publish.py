@@ -31,6 +31,15 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from http_safety import (
+    HTTPSRedirectHandler,
+    MAX_GZIP_DECOMPRESSED_BYTES,
+    MAX_HTTP_RESPONSE_BYTES,
+    decompress_gzip_bounded,
+    read_bounded,
+    require_https_url,
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 USER_AGENT = "model-compare (https://github.com/canonical/model-compare)"
@@ -143,17 +152,30 @@ def resolve_revision() -> str:
     return rev
 
 
-def run_script(script: Path, args: list[str], out: Path | None = None) -> None:
+def run_script(
+    script: Path,
+    args: list[str],
+    out: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> None:
     """Run a repo script, optionally redirecting stdout into `out`."""
     cmd = [sys.executable, str(script), *args]
+    extra = {"env": env} if env is not None else {}
     if out is None:
-        subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+        subprocess.run(cmd, cwd=REPO_ROOT, check=True, **extra)
     else:
         with open(out, "w") as fh:
-            subprocess.run(cmd, cwd=REPO_ROOT, stdout=fh, check=True)
+            subprocess.run(cmd, cwd=REPO_ROOT, stdout=fh, check=True, **extra)
 
 
-def run_pool_json(script: Path, args: list[str], out: Path) -> list:
+def run_pool_json(
+    script: Path,
+    args: list[str],
+    out: Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> list:
     """Run a --json pool query; a legitimately empty pool writes [].
 
     Exit 2 is the producer's "no models" signal. Only "no models satisfy the
@@ -161,7 +183,8 @@ def run_pool_json(script: Path, args: list[str], out: Path) -> list:
     is a regression and must fail the publish, so stderr is inspected.
     """
     cmd = [sys.executable, str(script), *args]
-    result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+    extra = {"env": env} if env is not None else {}
+    result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, **extra)
     if result.returncode == 0:
         out.write_text(result.stdout)
         return json.loads(result.stdout)
@@ -173,10 +196,17 @@ def run_pool_json(script: Path, args: list[str], out: Path) -> list:
     )
 
 
-def run_catalog(script: Path, args: list[str], out: Path) -> None:
+def run_catalog(
+    script: Path,
+    args: list[str],
+    out: Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> None:
     """Run a --catalog build into `out`; any failure (including exit 2) fails."""
     cmd = [sys.executable, str(script), *args]
-    result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+    extra = {"env": env} if env is not None else {}
+    result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, **extra)
     if result.returncode != 0:
         raise RuntimeError(
             f"publish: catalog build failed ({' '.join(cmd)}): {result.stderr.strip()}"
@@ -193,7 +223,7 @@ def run_validate_catalog(script: Path, path: Path) -> None:
     )
 
 
-class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+class _HTTPSOnlyRedirectHandler(HTTPSRedirectHandler):
     """Refuse a redirect that would leave HTTPS.
 
     canonical.github.io 301-redirects to http://model-compare.dev today;
@@ -202,14 +232,6 @@ class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     hop would be tamperable. The project-owned HTTPS URLs avoid the redirect
     in normal operation; this handler makes a future redirect fail loudly.
     """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        scheme = urllib.parse.urlsplit(newurl).scheme.lower()
-        if scheme != "https":
-            raise urllib.error.URLError(
-                f"refusing non-HTTPS redirect from {req.full_url} to {newurl}"
-            )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _open_prev(req, timeout: int):
@@ -227,6 +249,12 @@ def fetch_prev(url: str, timeout: int = 60, attempts: int = 3) -> bytes | None:
     failure raises RuntimeError. A 404 is the one honest "no previous
     artifact" answer (first run, or a deliberately removed file).
     """
+    try:
+        require_https_url(url)
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"publish: could not fetch previous artifact {url}: {exc}"
+        ) from exc
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     last_exc: Exception = RuntimeError("previous artifact fetch failed")
     for attempt in range(attempts):
@@ -237,12 +265,21 @@ def fetch_prev(url: str, timeout: int = 60, attempts: int = 3) -> bytes | None:
                     raise RuntimeError(
                         f"previous artifact {url} resolved to non-HTTPS {resp.geturl()}"
                     )
-                return resp.read()
+                data = read_bounded(resp, MAX_HTTP_RESPONSE_BYTES)
+                if data[:2] == b"\x1f\x8b":
+                    data = decompress_gzip_bounded(data, MAX_GZIP_DECOMPRESSED_BYTES)
+                return data
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
             last_exc = exc
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        except (
+            urllib.error.URLError,
+            OSError,
+            EOFError,
+            http.client.HTTPException,
+            ValueError,
+        ) as exc:
             last_exc = exc
         if attempt < attempts - 1:
             time.sleep(2**attempt)
@@ -550,9 +587,13 @@ def _artifact_bytes(path: Path) -> bytes:
         raise RuntimeError(f"publish: unreadable {path.name}: {exc}") from exc
 
 
+def _reject_json_constant(constant: str):
+    raise ValueError(f"non-finite JSON constant: {constant}")
+
+
 def _artifact_object(raw: bytes, name: str) -> dict:
     try:
-        doc = json.loads(raw)
+        doc = json.loads(raw, parse_constant=_reject_json_constant)
     except ValueError as exc:
         raise RuntimeError(f"publish: {name} is not JSON: {exc}") from exc
     if not isinstance(doc, dict):
@@ -657,8 +698,91 @@ def check_litellm(output_dir: Path, catalog: dict) -> None:
             )
 
 
+def _current_umask() -> int:
+    """Read the process umask without permanently modifying it."""
+    current = os.umask(0o022)
+    os.umask(current)
+    return current
+
+
+def _commit_staged_artifacts(
+    scratch: Path, output_dir: Path, names: tuple[str, ...]
+) -> None:
+    """Publish only `names` into `output_dir` with umask-respecting permissions.
+
+    Refuses symlink targets (including broken symlinks) and non-directory
+    targets. Fresh output directories are populated in a sibling staging
+    directory and renamed into place in one atomic swap. Existing directories
+    stage every file as a same-directory temp file first so disk/copy errors
+    leave existing files untouched, then commit via per-file os.replace (each
+    file replacement is atomic; callers needing cross-file snapshot isolation
+    should deploy into a fresh directory) and remove only stale regular files
+    or symlinks outside `names` (never deleting arbitrary subdirectories).
+    """
+    if output_dir.is_symlink():
+        raise RuntimeError(
+            f"publish: refusing to write through symlink output_dir: {output_dir}"
+        )
+    if output_dir.exists() and not output_dir.is_dir():
+        raise RuntimeError(
+            f"publish: output_dir exists and is not a directory: {output_dir}"
+        )
+    umask = _current_umask()
+    dir_mode = 0o777 & ~umask
+    file_mode = 0o666 & ~umask
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    if not output_dir.exists():
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output_dir.name}.staging-", dir=output_dir.parent
+            )
+        )
+        try:
+            os.chmod(staging, dir_mode)
+            for name in names:
+                dst = staging / name
+                shutil.copyfile(scratch / name, dst)
+                os.chmod(dst, file_mode)
+            os.replace(staging, output_dir)
+            staging = None
+        finally:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+        return
+    # Existing directory: stage all temp files first so a mid-copy failure
+    # leaves every existing file intact, then commit via os.replace.
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for name in names:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{name}.",
+                suffix=".tmp",
+                dir=output_dir,
+            )
+            tmp_path = Path(tmp_name)
+            staged.append((tmp_path, output_dir / name))
+            with os.fdopen(fd, "wb") as out_fh, open(scratch / name, "rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh)
+            os.chmod(tmp_path, file_mode)
+        for tmp_path, dst in staged:
+            os.replace(tmp_path, dst)
+        staged.clear()
+    finally:
+        for tmp_path, _dst in staged:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    wanted = set(names)
+    for child in list(output_dir.iterdir()):
+        if child.name in wanted:
+            continue
+        # Only unlink stale files or symlinks; never rmtree arbitrary subdirs.
+        if child.is_symlink() or child.is_file():
+            child.unlink()
+
+
 def build_site(output_dir: Path) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = (
         "data.json",
         "catalog.json",
@@ -671,17 +795,20 @@ def build_site(output_dir: Path) -> None:
     )
     with tempfile.TemporaryDirectory(prefix="mc-build-") as tmp:
         scratch = Path(tmp)
+        # Isolate the response cache per build so local ~/.cache entries cannot
+        # poison a publish or expire midway across the 9 model_compare.py runs.
+        cache_dir = scratch / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        build_env = {**os.environ, "XDG_CACHE_HOME": str(cache_dir)}
         model_compare = REPO_ROOT / "model_compare.py"
 
         # --catalog first: it fetches OpenRouter/AA data and primes the shared
-        # caches, so later invocations very likely rank identical inputs.
-        # Not guaranteed: degraded fetches (empty discounts, no AA entries)
-        # are never cached, so a later run may fetch different data. That
-        # fails loudly (order_rows, check_best) and the next run self-heals.
+        # per-build cache, so later invocations rank identical inputs.
         run_script(
             model_compare,
             ["--catalog", *MODEL_COMPARE_FILTER_ARGS],
             out=scratch / "catalog.json",
+            env=build_env,
         )
         # Gates before anything else runs, so a failed AA source gate or an
         # endpoint-drop exodus writes no publish artifacts to output_dir.
@@ -691,6 +818,7 @@ def build_site(output_dir: Path) -> None:
             model_compare,
             ["--best", *MODEL_COMPARE_FILTER_ARGS],
             out=scratch / "best.txt",
+            env=build_env,
         )
         for priority in PRIORITIES:
             run_script(
@@ -704,6 +832,7 @@ def build_site(output_dir: Path) -> None:
                     *MODEL_COMPARE_FILTER_ARGS,
                 ],
                 out=scratch / f"{priority}.json",
+                env=build_env,
             )
 
         for url, name in (
@@ -714,6 +843,10 @@ def build_site(output_dir: Path) -> None:
         ):
             prev = fetch_prev(url)
             if prev is not None:
+                # A non-404 previous artifact must be a valid JSON object: a
+                # corrupt HTTP 200 body must abort publish instead of silently
+                # resetting 10-day history, alert counters, or litellm.json.
+                _artifact_object(prev, name)
                 (scratch / name).write_bytes(prev)
 
         # The BerriAI map is optional input: a transient GitHub failure must
@@ -745,13 +878,14 @@ def build_site(output_dir: Path) -> None:
             ],
         )
 
+        revision = resolve_revision()
         litellm_args = [
             "--catalog",
             str(scratch / "catalog.json"),
             "--output-dir",
             str(scratch / "litellm"),
             "--revision",
-            resolve_revision(),
+            revision,
             "--upstream-status",
             "ok" if upstream is not None else "failed",
             "--upstream-url",
@@ -789,6 +923,7 @@ def build_site(output_dir: Path) -> None:
             model_compare,
             ["--catalog", "--no-zdr", "--zdr-facts", *MODEL_COMPARE_FILTER_ARGS],
             nonzdr_catalog,
+            env=build_env,
         )
         run_validate_catalog(WEB_DIR / "build_site_data.py", nonzdr_catalog)
         check_nonzdr_catalog(nonzdr_catalog)
@@ -808,6 +943,7 @@ def build_site(output_dir: Path) -> None:
                     *MODEL_COMPARE_FILTER_ARGS,
                 ],
                 rows_path,
+                env=build_env,
             )
             nonzdr_args += ["--nonzdr-priority", f"{p}={rows_path}"]
 
@@ -827,7 +963,7 @@ def build_site(output_dir: Path) -> None:
                 "--highlights-file",
                 str(scratch / "highlights-new.json"),
                 "--revision",
-                resolve_revision(),
+                revision,
                 *priority_args,
                 *nonzdr_args,
             ],
@@ -848,16 +984,11 @@ def build_site(output_dir: Path) -> None:
         catalog = check_stamps(scratch)
         check_best(scratch, catalog)
         check_litellm(scratch, catalog)
-        for name in artifacts:
-            shutil.copyfile(scratch / name, output_dir / name)
-        merged_path = output_dir / LITELLM_MERGED
-        if (scratch / LITELLM_MERGED).is_file():
-            shutil.copyfile(scratch / LITELLM_MERGED, merged_path)
-            print(f"publish: wrote {merged_path}")
-        elif merged_path.exists():
-            # No merged map this run (first run, or an honest 404): do not
-            # leave a stale deployed map pretending to be current.
-            merged_path.unlink()
+        has_merged = (scratch / LITELLM_MERGED).is_file()
+        published = artifacts + ((LITELLM_MERGED,) if has_merged else ())
+        _commit_staged_artifacts(scratch, output_dir, published)
+        if has_merged:
+            print(f"publish: wrote {output_dir / LITELLM_MERGED}")
     for name in artifacts:
         print(f"publish: wrote {output_dir / name}")
 

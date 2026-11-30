@@ -1051,7 +1051,7 @@ def test_schedule_drop_reason():
     assert dropped["schedule"] == 1
 
 
-def test_free_drop_runs_on_effective_prices():
+def test_free_drop_runs_on_effective_prices(monkeypatch):
     tiered_free = {
         "prompt": "0",
         "completion": "0",
@@ -1067,16 +1067,39 @@ def test_free_drop_runs_on_effective_prices():
         make_model(id="acme/tiered-free", pricing=tiered_free),
         make_model(id="acme/plain-free", pricing={"prompt": "0", "completion": "0"}),
     ]
-    candidates, dropped = mc.build_candidates(
+    args = make_args(min_context=1_000_000, exclude_free=True)
+    candidates, _dropped = mc.build_candidates(
         models,
-        make_args(min_context=1_000_000, exclude_free=True),
+        args,
         {},
         {"acme/tiered-free", "acme/plain-free"},
         [],
         zdr_strict_ids={"acme/tiered-free", "acme/plain-free"},
     )
-    assert [cand["id"] for cand in candidates] == ["acme/tiered-free"]
-    assert dropped["free"] == 1
+    endpoints_by_id = {
+        "acme/tiered-free": [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                context_length=1_000_000,
+                pricing=tiered_free,
+            )
+        ],
+        "acme/plain-free": [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                context_length=1_000_000,
+                pricing={"prompt": 0.0, "completion": 0.0},
+            )
+        ],
+    }
+    monkeypatch.setattr(
+        mc, "fetch_model_endpoints", lambda mid, a: endpoints_by_id[mid]
+    )
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert [cand["id"] for cand in survivors] == ["acme/tiered-free"]
+    assert extra["free"] == 1
 
 
 def test_base_validity_uses_base_prices():
@@ -1372,7 +1395,7 @@ def test_parse_endpoints_new_fields_default_to_null():
     assert ep["max_prompt_tokens"] is None
 
 
-def test_parse_endpoints_rejects_bool_and_nonpositive_context():
+def test_parse_endpoints_rejects_bool_and_preserves_nonpositive_context():
     ep = mc.parse_endpoints(
         {
             "data": {
@@ -1384,7 +1407,13 @@ def test_parse_endpoints_rejects_bool_and_nonpositive_context():
             }
         }
     )
-    assert [row["context_length"] for row in ep] == [None, None, None]
+    # bool is not a context length (becomes None); non-positive integers are
+    # preserved so _endpoint_capabilities_ok fails closed instead of treating
+    # them as unknown.
+    assert [row["context_length"] for row in ep] == [None, 0, -1]
+    args = make_args(min_context=1_000_000)
+    assert not mc.baseline_eligible(ep[1], "fp8", "z-ai", args)
+    assert not mc.baseline_eligible(ep[2], "fp8", "z-ai", args)
 
 
 def test_parse_endpoints_keeps_endpoint_capabilities():
@@ -1423,14 +1452,15 @@ def test_baseline_eligible_requires_endpoint_context_floor():
     args = make_args(min_context=1_000_000)
     short = _endpoint(max_prompt_tokens=524288)
     fallback_short = _endpoint(context_length=524288)
-    enough = _endpoint(max_prompt_tokens=1_000_000)
-    # max_prompt_tokens is the authority when present, even when the
-    # catalog context_length looks large enough.
+    enough = _endpoint(max_prompt_tokens=1_000_000, context_length=1_000_000)
+    # Both max_prompt_tokens and context_length must clear min_context when present.
     masked = _endpoint(max_prompt_tokens=524288, context_length=2_000_000)
+    context_shorter = _endpoint(max_prompt_tokens=2_000_000, context_length=524288)
     unknown = _endpoint(context_length=None)
     assert not mc.baseline_eligible(short, "fp8", "z-ai", args)
     assert not mc.baseline_eligible(fallback_short, "fp8", "z-ai", args)
     assert not mc.baseline_eligible(masked, "fp8", "z-ai", args)
+    assert not mc.baseline_eligible(context_shorter, "fp8", "z-ai", args)
     assert mc.baseline_eligible(enough, "fp8", "z-ai", args)
     # Missing endpoint metadata falls back to the model-level check.
     assert mc.baseline_eligible(unknown, "fp8", "z-ai", args)
@@ -2252,6 +2282,12 @@ def test_build_endpoint_policy_projects_frontend_rows():
             "deranked": True,
             "training": True,
         },
+        ("provider", "acme/a", "acme"): {
+            "byok_only": None,
+            "moderation_required": False,
+            "deranked": None,
+            "training": True,
+        },
         ("acme/a", "acme/fp8"): {
             "byok_only": None,
             "moderation_required": None,
@@ -2333,7 +2369,7 @@ def test_build_endpoint_policy_batch_only_row_informs_base_provider():
     assert policy[("acme/a:batch", "acme")]["byok_only"] is True
     # The base entry exists only as a provider-wide row: no byok/deranked,
     # but the provider-level moderation still reaches the base candidate.
-    provider = policy[("acme/a", "acme")]
+    provider = policy[("provider", "acme/a", "acme")]
     assert provider["byok_only"] is None
     assert provider["moderation_required"] is True
     assert not mc.endpoint_policy_allowed(
@@ -2370,7 +2406,7 @@ def test_build_endpoint_policy_provider_flags_inherit_across_regions():
         ]
     )
     exact = policy[("amazon/nova-2-lite-v1", "amazon-bedrock/eu-west-1")]
-    provider = policy[("amazon/nova-2-lite-v1", "amazon-bedrock")]
+    provider = policy[("provider", "amazon/nova-2-lite-v1", "amazon-bedrock")]
     assert exact["moderation_required"] is True
     assert exact["training"] is False
     assert provider == {
@@ -5446,17 +5482,35 @@ def test_build_candidates_drops_negative_pricing():
     assert dropped["pricing"] == 1
 
 
-def test_build_candidates_exclude_free():
+def test_build_candidates_exclude_free(monkeypatch):
+    # --exclude-free follows the quoted baseline endpoint (consistent with
+    # --discount): build_candidates keeps the model so a paid baseline is not
+    # lost to a $0 featured headline, and apply_endpoint_pricing drops a $0/$0
+    # baseline under reason "free".
     models = [make_model(pricing={"prompt": "0", "completion": "0"})]
-    candidates, dropped = mc.build_candidates(
+    args = make_args(exclude_free=True)
+    candidates, _dropped = mc.build_candidates(
         models,
-        make_args(exclude_free=True),
+        args,
         {},
         {"acme/model-a"},
         zdr_strict_ids={"acme/model-a"},
     )
-    assert candidates == []
-    assert dropped["free"] == 1
+    assert len(candidates) == 1
+    monkeypatch.setattr(
+        mc,
+        "fetch_model_endpoints",
+        lambda mid, a: [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                pricing={"prompt": 0.0, "completion": 0.0},
+            )
+        ],
+    )
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert survivors == []
+    assert extra["free"] == 1
 
 
 def test_build_candidates_drops_non_text_output():
@@ -6489,11 +6543,11 @@ def test_fetch_openrouter_frontend_aa_cache_hit_skips_base_fetch(monkeypatch, tm
             }
         )
     )
-    (cache_dir / "openrouter-frontend-endpoint-policy-v3.json").write_text(
+    (cache_dir / f"{mc.FRONTEND_ENDPOINT_POLICY_CACHE}.json").write_text(
         json.dumps(
             {
                 "fetched_at": time.time(),
-                "payload": [["acme/a", "acme", None, None, None, None]],
+                "payload": [["exact", "acme/a", "acme", None, None, None, None]],
             }
         )
     )
@@ -14010,14 +14064,14 @@ def test_redirect_cross_host_strips_bearer_token():
     assert new.full_url == "https://evil.example.test/b"
 
 
-def test_redirect_scheme_downgrade_strips_api_key():
-    new = _redirect("https://api.example.test/a", "http://api.example.test/b")
-    assert not new.has_header("X-api-key")
+def test_redirect_scheme_downgrade_refused():
+    with pytest.raises(mc.urllib.error.URLError, match="non-HTTPS redirect"):
+        _redirect("https://api.example.test/a", "http://api.example.test/b")
 
 
-def test_redirect_scheme_downgrade_strips_bearer_token():
-    new = _redirect("https://api.example.test/a", "http://api.example.test/b")
-    assert not new.has_header("Authorization")
+def test_redirect_ftp_scheme_refused():
+    with pytest.raises(mc.urllib.error.URLError, match="non-HTTPS redirect"):
+        _redirect("https://api.example.test/a", "ftp://api.example.test/b")
 
 
 def test_redirect_explicit_default_port_keeps_credentials():
@@ -14027,11 +14081,9 @@ def test_redirect_explicit_default_port_keeps_credentials():
     assert new is not None
     assert new.get_header("X-api-key") == "secret"
     assert new.get_header("Authorization") == "Bearer session-key"
-    # The http/80 equivalent.
-    new = _redirect("http://api.example.test/a", "http://api.example.test:80/b")
-    assert new is not None
-    assert new.get_header("X-api-key") == "secret"
-    assert new.get_header("Authorization") == "Bearer session-key"
+    # Non-HTTPS redirects are refused fail-closed even on port 80.
+    with pytest.raises(mc.urllib.error.URLError, match="non-HTTPS redirect"):
+        _redirect("http://api.example.test/a", "http://api.example.test:80/b")
 
 
 def test_redirect_default_port_to_explicit_keeps_credentials():
@@ -18144,3 +18196,744 @@ def test_parse_catalog_v6_hydrates_promoted_unlabeled_quality():
     assert by_id["acme/model-a"]["index"] == 27.8
     assert by_id["acme/model-a"]["effort"] is None
     assert depths["acme/model-a"]["unlabeled"]["index"] == 27.8
+
+
+# ---------------------------------------------------------------------------
+# Adversarial review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_http_get_rejects_non_https_initial_and_final_url(monkeypatch):
+    with pytest.raises(mc.urllib.error.URLError, match="non-HTTPS URL"):
+        mc.http_get("http://example.test/data.json")
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def geturl(self):
+            return "http://downgraded.example.test/data.json"
+
+        def read(self, n=-1):
+            return b"{}"
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            return FakeResp()
+
+    monkeypatch.setattr(mc.urllib.request, "build_opener", lambda *h: FakeOpener())
+    with pytest.raises(mc.urllib.error.URLError, match="non-HTTPS"):
+        mc.http_get("https://example.test/data.json")
+
+
+def test_http_get_enforces_response_and_gzip_size_limits(monkeypatch):
+    monkeypatch.setattr(mc, "MAX_HTTP_RESPONSE_BYTES", 32)
+    monkeypatch.setattr(mc, "MAX_GZIP_DECOMPRESSED_BYTES", 64)
+
+    class StreamResp:
+        def __init__(self, payload):
+            self._buf = payload
+            self._pos = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def geturl(self):
+            return "https://example.test/x"
+
+        def read(self, n=-1):
+            if self._pos >= len(self._buf):
+                return b""
+            end = len(self._buf) if n < 0 else self._pos + n
+            chunk = self._buf[self._pos : end]
+            self._pos = end
+            return chunk
+
+    monkeypatch.setattr(
+        mc.urllib.request,
+        "build_opener",
+        lambda *h: type(
+            "O", (), {"open": lambda self, req, timeout=None: StreamResp(b"x" * 40)}
+        )(),
+    )
+    with pytest.raises(ValueError, match="exceeded 32 bytes"):
+        mc.http_get("https://example.test/big")
+
+    bomb = mc.gzip.compress(b"A" * 200)
+    monkeypatch.setattr(mc, "MAX_HTTP_RESPONSE_BYTES", 1024)
+    monkeypatch.setattr(
+        mc.urllib.request,
+        "build_opener",
+        lambda *h: type(
+            "O", (), {"open": lambda self, req, timeout=None: StreamResp(bomb)}
+        )(),
+    )
+    with pytest.raises(
+        ValueError, match="decompressed HTTP response exceeded 64 bytes"
+    ):
+        mc.http_get("https://example.test/bomb")
+
+
+def _adv_candidate(**overrides):
+    cands, _ = mc.build_candidates(
+        [
+            make_model(
+                id=overrides.get("id", "acme/a"),
+                context_length=overrides.get("context", 1_000_000),
+            )
+        ],
+        make_args(no_zdr=True, min_context=0),
+        {},
+        set(),
+    )
+    cand = cands[0]
+    mc.compute_scores([cand], make_args(no_zdr=True, min_context=0), {})
+    cand.update(overrides)
+    return cand
+
+
+def test_parse_endpoints_sanitizes_nan_in_overrides_and_print_catalog_forbids_nan(
+    capsys,
+):
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        pricing={
+                            "prompt": "0.000001",
+                            "completion": "0.000002",
+                            "overrides": [
+                                {"min_prompt_tokens": 100000, "prompt": float("nan")},
+                                {"min_prompt_tokens": 200000, "prompt": float("inf")},
+                            ],
+                        }
+                    )
+                ]
+            }
+        }
+    )
+    # Valid RFC 8259 JSON (no NaN/Infinity literals)
+    text = json.dumps(eps, allow_nan=False)
+    assert "NaN" not in text and "Infinity" not in text
+    with pytest.raises(ValueError):
+        mc.print_catalog({"bad": float("nan")})
+    with pytest.raises(ValueError):
+        mc.print_json([_adv_candidate(score=float("nan"))])
+
+
+def test_coerce_int_and_created_harden_overflow_inf_nan_and_ms_timestamps():
+    assert mc.coerce_int(float("inf"), 0) == 0
+    assert mc.coerce_int(float("-inf"), 0) == 0
+    assert mc.coerce_int("Infinity", 0) == 0
+    assert mc.coerce_int(float("nan"), 0) == 0
+    assert mc.coerce_int(10**400, 0) == 0
+    assert mc.coerce_int(True, 0) == 0
+
+    args = make_args(no_zdr=True, min_context=0)
+    models = [
+        make_model(id="acme/ms-ts", created=1770000000000),
+        make_model(id="acme/huge-ts", created=10**400),
+        make_model(id="acme/inf-ts", created=float("inf")),
+        make_model(id="acme/bool-ts", created=True),
+        make_model(id="acme/inf-ctx", context_length=float("inf")),
+    ]
+    cands, dropped = mc.build_candidates(models, args, {}, set())
+    assert len(cands) == 5
+    for cand in cands:
+        if cand["id"] != "acme/inf-ctx":
+            assert cand["age_days"] is None
+    mc.compute_scores(cands, args, {})
+    cat = mc.build_catalog(args, models, cands, dropped, [], {}, {}, None, {}, {})
+    assert all(
+        m["listed_at"] is None for m in cat["models"] if m["id"] != "acme/inf-ctx"
+    )
+
+
+def test_build_schedules_clamps_negative_context_and_deduplicates_ids():
+    args = make_args(no_zdr=True, min_context=0)
+    models = [
+        make_model(id="acme/sched", context_length=-50, pricing=hy4_pricing()),
+        make_model(id="acme/sched", context_length=100000, pricing=hy4_pricing()),
+    ]
+    entries = mc.build_schedules(models, args, {}, {}, {})
+    assert len(entries) == 1
+    assert entries[0]["context"] == 0
+
+
+def test_corrupt_endpoint_policy_cache_does_not_silently_disable_gates(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    cache_dir = tmp_path / "model-compare"
+    cache_dir.mkdir(parents=True)
+    # Corrupt cache: truthy list with invalid rows must refetch, not set {}.
+    (cache_dir / f"{mc.FRONTEND_ENDPOINT_POLICY_CACHE}.json").write_text(
+        json.dumps({"fetched_at": time.time(), "payload": [["bad"]]})
+    )
+    calls = []
+    stub_frontend(monkeypatch, calls, frontend_payload(), zdr_payload())
+    res = mc.fetch_openrouter_frontend(make_args(no_cache=False, cache_ttl=3600))
+    assert any("models/find" in url for url in calls)
+    assert "endpoint_policy" not in res[5]
+
+
+def test_load_cache_handles_overflow_and_inf_fetched_at(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    cache_dir = tmp_path / "model-compare"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "huge.json").write_text(
+        '{"fetched_at": ' + "9" * 400 + ', "payload": [1]}'
+    )
+    (cache_dir / "inf.json").write_text('{"fetched_at": Infinity, "payload": [1]}')
+    assert mc.load_cache("huge", 3600) is None
+    assert mc.load_cache("inf", 3600) is None
+
+
+def test_remote_json_malformed_shapes_degrade_without_crashing(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    # Huge int in build_aa_benchmarks and non-dict benchmarks
+    assert mc.build_aa_benchmarks(["not-a-dict"]) == {}
+    assert (
+        mc.build_aa_benchmarks({"acme/a": {"aa": {"intelligence_index": 10**400}}})
+        == {}
+    )
+    # Non-finite / bool / out-of-range / huge discounts in models/find are rejected
+    bad_frontend = {
+        "data": {
+            "models": [
+                {"slug": 123, "endpoint": {"pricing": {"discount": 0.5}}},
+                {"slug": "acme/a", "endpoint": "not-a-dict"},
+                {"slug": "acme/b", "endpoint": {"pricing": "not-a-dict"}},
+                {
+                    "slug": "acme/nan",
+                    "endpoint": {"pricing": {"discount": float("nan")}},
+                },
+                {
+                    "slug": "acme/inf",
+                    "endpoint": {"pricing": {"discount": float("inf")}},
+                },
+                {"slug": "acme/bool", "endpoint": {"pricing": {"discount": True}}},
+                {"slug": "acme/huge", "endpoint": {"pricing": {"discount": 10**400}}},
+                {"slug": "acme/over", "endpoint": {"pricing": {"discount": 1.5}}},
+                {"slug": "acme/neg", "endpoint": {"pricing": {"discount": -0.2}}},
+                {"slug": "acme/ok", "endpoint": {"pricing": {"discount": 0.25}}},
+            ],
+            "benchmarks": [],
+        }
+    }
+    monkeypatch.setattr(
+        mc,
+        "fetch_json",
+        lambda url, **k: bad_frontend if "find" in url else zdr_payload(),
+    )
+    res = mc.fetch_openrouter_frontend(make_args(no_cache=True))
+    assert res[0] == {"acme/ok": 0.25}
+
+    # Non-finite AA index version is ignored
+    monkeypatch.setattr(
+        mc,
+        "fetch_json",
+        lambda url, **k: {
+            "intelligence_index_version": float("inf"),
+            "data": [
+                {
+                    "id": "1",
+                    "slug": "m-high",
+                    "name": "M (high)",
+                    "evaluations": {"artificial_analysis_intelligence_index": 50.0},
+                }
+            ],
+            "pagination": {"has_more": False},
+        },
+    )
+    entries, version = mc.aa_api_entries("k")
+    assert len(entries) == 1
+    assert version is None
+
+
+def test_select_default_depth_unknown_metadata_and_non_reasoning():
+    args = make_args(no_zdr=True, min_context=0)
+    models = [make_model(id="openai/gpt-5", name="OpenAI: GPT-5")]
+    reasoning_by_id = mc.build_reasoning_metadata(models, frontend_models=[])
+    cands, _ = mc.build_candidates(
+        models, args, {}, set(), reasoning_by_id=reasoning_by_id
+    )
+    dl = mc.build_aa_depth_lookup(
+        [
+            {
+                "id": "1",
+                "slug": "gpt-5-high",
+                "name": "GPT-5 (high)",
+                "index": 72.0,
+                "creator": "OpenAI",
+            },
+            {
+                "id": "2",
+                "slug": "gpt-5-medium",
+                "name": "GPT-5 (medium)",
+                "index": 68.0,
+                "creator": "OpenAI",
+            },
+        ]
+    )
+    q, _ = mc.resolve_quality(cands, {}, {}, [], "AA API v2", depth_lookup=dl)
+    assert q["openai/gpt-5"]["index"] == 72.0
+    assert q["openai/gpt-5"]["effort"] == "high"
+
+    # Confirmed non-reasoning model must never pick a "reasoning" AA row.
+    non_reasoning_cand = {
+        "supported_efforts": [],
+        "reasoning": {"is_reasoning": False, "supported_efforts": []},
+    }
+    depths = {
+        "reasoning": {"effort": "reasoning", "index": 80.0},
+        "none": {"effort": "none", "index": 50.0},
+    }
+    assert mc.select_default_depth(non_reasoning_cand, depths) == "none"
+    assert (
+        mc.select_default_depth(
+            non_reasoning_cand, {"reasoning": {"effort": "reasoning", "index": 80.0}}
+        )
+        is None
+    )
+
+
+def test_effective_pricing_sorts_unsorted_tiers_and_rejects_zero_threshold():
+    pricing = {
+        "prompt": "0.000001",
+        "completion": "0.000002",
+        "overrides": [
+            {"min_prompt_tokens": 0, "prompt": "0.000099", "completion": "0.000099"},
+            {
+                "min_prompt_tokens": 500000,
+                "prompt": "0.000004",
+                "completion": "0.000020",
+            },
+            {
+                "min_prompt_tokens": 200000,
+                "prompt": "0.000002",
+                "completion": "0.000010",
+            },
+        ],
+    }
+    eff = mc.effective_pricing(pricing, 1_000_000, 0.75)
+    assert eff["price_in"] == 4e-6
+    assert eff["price_out"] == 20e-6
+    assert eff["tier_prompt_tokens"] == 500000
+    assert [t["min_prompt_tokens"] for t in eff["tiers"]] == [200000, 500000]
+
+
+def test_exclude_free_uses_endpoint_baseline_not_headline(monkeypatch):
+    args = make_args(no_zdr=True, exclude_free=True, min_context=0)
+    models = [
+        # Headline says $0/$0, live baseline is paid -> MUST survive
+        make_model(id="acme/paid-real", pricing={"prompt": "0", "completion": "0"}),
+        # Headline says paid, live baseline is $0/$0 -> MUST be dropped as "free"
+        make_model(
+            id="acme/free-real",
+            pricing={"prompt": "0.000001", "completion": "0.000002"},
+        ),
+    ]
+    cands, dropped = mc.build_candidates(models, args, {}, set())
+    assert [c["id"] for c in cands] == ["acme/paid-real", "acme/free-real"]
+    eps = {
+        "acme/paid-real": [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                pricing={"prompt": 1e-6, "completion": 2e-6},
+            )
+        ],
+        "acme/free-real": [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                pricing={"prompt": 0.0, "completion": 0.0},
+            )
+        ],
+    }
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps[mid])
+    survivors, extra = mc.apply_endpoint_pricing(cands, args, [])
+    assert [c["id"] for c in survivors] == ["acme/paid-real"]
+    assert extra == {"free": 1}
+
+
+def test_duplicate_model_ids_deduplicated_and_pool_accounting_holds():
+    args = make_args(no_zdr=True, min_context=0)
+    models = [
+        make_model(id="acme/dup"),
+        make_model(id="acme/dup"),
+    ]
+    filtered = []
+    cands, dropped = mc.build_candidates(models, args, {}, set(), filtered)
+    assert [c["id"] for c in cands] == ["acme/dup"]
+    assert dropped == {"malformed id": 1}
+    assert filtered == []
+    mc.compute_scores(cands, args, {})
+    cat = mc.build_catalog(args, models, cands, dropped, filtered, {}, {}, None, {}, {})
+    assert (
+        sum(cat["pool"]["dropped"].values()) + cat["pool"]["candidates"]
+        == cat["pool"]["listed"]
+    )
+
+
+def test_build_steering_deduplicates_tags_and_never_places_tag_in_both_order_and_ignore():
+    args = make_args(min_context=0)
+    ep_good = _endpoint(
+        provider_name="Acme", tag="acme/fp8", quantization="fp8", status=0
+    )
+    ep_dup_bad = _endpoint(
+        provider_name="Acme", tag="acme/fp8", quantization="int4", status=0
+    )
+    steering = mc.build_steering(
+        "acme/a", [ep_good, ep_dup_bad], [True, False], "fp8", args
+    )
+    assert steering["provider"]["order"] == ["acme/fp8"]
+    assert "acme/fp8" not in steering["provider"]["ignore"]
+
+
+def test_endpoint_policy_standard_endpoint_training_does_not_leak_to_variants_or_regions():
+    policy = mc.build_endpoint_policy(
+        [
+            {
+                "slug": "acme/a",
+                "endpoint": {
+                    "provider_slug": "acme",
+                    "variant": "standard",
+                    "data_policy": {"training": True},
+                    "provider_info": {"dataPolicy": {"training": False}},
+                },
+            }
+        ]
+    )
+    args = make_args()
+    assert not mc.endpoint_policy_allowed(_endpoint(tag="acme"), "acme/a", args, policy)
+    assert mc.endpoint_policy_allowed(
+        _endpoint(tag="acme"), "acme/a:free", args, policy
+    )
+    assert mc.endpoint_policy_allowed(_endpoint(tag="acme/eu"), "acme/a", args, policy)
+    rows = mc._endpoint_policy_cache_rows(policy)
+    assert mc._endpoint_policy_from_cache_rows(rows) == policy
+
+
+def test_empty_discount_pool_reports_filter_miss_not_endpoint_stage(
+    monkeypatch, capsys
+):
+    args = make_args(no_zdr=True, discount=True, min_context=0)
+    models = [make_model(id="acme/a")]
+    monkeypatch.setattr(
+        mc,
+        "fetch_openrouter_frontend",
+        lambda a: mc.FrontendResult(
+            ({}, set(), set(), set(), {}, set(), []), None, None
+        ),
+    )
+    monkeypatch.setattr(
+        mc,
+        "fetch_model_endpoints",
+        lambda mid, a: [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                pricing={"prompt": 1e-6, "completion": 2e-6, "discount": 0.0},
+            )
+        ],
+    )
+    monkeypatch.setattr(mc, "fetch_quality_catalog", lambda a: None)
+    assert mc.run(args, models, False) == 2
+    err = capsys.readouterr().err
+    assert "no models satisfy the filters" in err
+    assert "no models after the endpoint stage" not in err
+
+
+def test_fetch_model_endpoints_rejects_traversal_and_encodes_id(monkeypatch):
+    args = make_args(no_cache=True)
+    for bad in ("acme/../../secret", "acme/foo?x=1#", "acme/foo\x00bar", "../a"):
+        with pytest.raises(ValueError, match="invalid model id"):
+            mc.fetch_model_endpoints(bad, args)
+    # Valid model id hits the encoded OpenRouter endpoints URL.
+    seen_urls = []
+
+    def fake_fetch(url, **kwargs):
+        seen_urls.append(url)
+        return {"data": {"endpoints": [_endpoint(tag="acme")]}}
+
+    monkeypatch.setattr(mc, "fetch_json", fake_fetch)
+    monkeypatch.setattr(mc, "save_cache", lambda *a, **k: None)
+    eps = mc.fetch_model_endpoints("acme/model-a:free", args)
+    assert seen_urls == [
+        "https://openrouter.ai/api/v1/models/acme/model-a:free/endpoints"
+    ]
+    assert len(eps) == 1
+    # save_cache with NUL byte does not raise unhandled ValueError
+    mc.save_cache("bad\x00name", {"ok": True})
+
+
+def test_terminal_sanitization_strips_escapes_from_efforts_and_warnings(capsys):
+    mc.warn("upstream failed: \x1b[31mFAKE\x1b[0m\nforged line")
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert "\n" not in err.rstrip("\n")
+
+    cand = _adv_candidate(
+        id="acme/a",
+        quality=50.0,
+        quality_record={"index": 50.0, "effort": "high\x1b]52;c;xx\x07"},
+        default_effort="high\x1b]52;c;xx\x07",
+        reasoning={
+            "default_effort": "high\x1b]52;c;xx\x07",
+            "supported_efforts": ["high\x1b]52;c;xx\x07"],
+            "is_reasoning": True,
+        },
+        reasoning_depths=[
+            {"effort": "high\x1b]52;c;xx\x07", "index": 50.0, "cost_per_task_usd": 1.0}
+        ],
+    )
+    cells = mc.table_cells(cand, 1)
+    assert "\x1b" not in cells["DEPTH"] and "\x07" not in cells["DEPTH"]
+    assert "\x1b" not in cells["QUALITY"] and "\x07" not in cells["QUALITY"]
+    mc.print_depth_detail([cand], mc.Style(False))
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out
+
+
+def test_extreme_prices_no_zero_division_or_infinity_overflow():
+    args = make_args(min_context=0)
+    ep_tiny = _endpoint(pricing={"prompt": 1e-200, "completion": 1e-200})
+    ep_non_elig = _endpoint(
+        quantization="int4", pricing={"prompt": 1e-200, "completion": 1e-200}
+    )
+    ann = mc.build_annotations(
+        [ep_tiny, ep_non_elig],
+        [True, False],
+        ep_tiny,
+        1_000_000,
+        args,
+        default_precision="fp8",
+        author="z-ai",
+    )
+    assert ann["risk_flag"] is False
+    # Huge price > 1e302 overflows per-1M -> rejected instead of producing Infinity
+    models = [
+        make_model(
+            id="acme/huge-price", pricing={"prompt": "1e305", "completion": "1e305"}
+        )
+    ]
+    cands, dropped = mc.build_candidates(
+        models, make_args(no_zdr=True, min_context=0), {}, set()
+    )
+    assert cands == []
+    assert dropped["pricing"] == 1
+
+
+def test_deranked_fallback_runs_when_non_deranked_baseline_is_unpublishable(
+    monkeypatch,
+):
+    args = make_args(no_zdr=True, min_context=1_000_000)
+    cand = _adv_candidate(id="acme/a", context=1_000_000)
+    # Non-deranked endpoint has tier price over null base (unpublishable).
+    ep_unpub = _endpoint(
+        provider_name="Acme",
+        tag="acme/a",
+        context_length=1_000_000,
+        pricing={
+            "prompt": None,
+            "completion": None,
+            "overrides": [
+                {
+                    "min_prompt_tokens": 100000,
+                    "prompt": "0.000001",
+                    "completion": "0.000002",
+                }
+            ],
+        },
+    )
+    ep_deranked = _endpoint(
+        provider_name="Acme",
+        tag="acme/b",
+        context_length=1_000_000,
+        pricing={"prompt": 2e-6, "completion": 4e-6},
+    )
+    policy = {
+        ("acme/a", "acme/b"): {
+            "byok_only": False,
+            "moderation_required": False,
+            "deranked": True,
+            "training": False,
+        }
+    }
+    monkeypatch.setattr(
+        mc, "fetch_model_endpoints", lambda mid, a: [ep_unpub, ep_deranked]
+    )
+    survivors, extra = mc.apply_endpoint_pricing(
+        [cand], args, [], endpoint_policy=policy
+    )
+    assert len(survivors) == 1
+    assert survivors[0]["steering"]["provider"]["order"][0] == "acme/b"
+    assert extra == {}
+
+
+def test_gzip_decompression_bounds_members_and_truncated_raises_bad_gzip():
+    # Two valid concatenated members decompress cleanly.
+    two = mc.gzip.compress(b'{"a":') + mc.gzip.compress(b"1}")
+    assert mc._decompress_gzip_bounded(two) == b'{"a":1}'
+    # Many concatenated empty members are rejected in O(1) time (not O(N^2)).
+    many_empty = mc.gzip.compress(b"") * (mc.MAX_GZIP_MEMBERS + 50)
+    with pytest.raises(ValueError, match="exceeded .* members"):
+        mc._decompress_gzip_bounded(many_empty)
+    # Truncated gzip raises BadGzipFile (an OSError), not uncaught EOFError.
+    truncated = mc.gzip.compress(b'{"hello":"world"}')[:-4]
+    with pytest.raises(mc.gzip.BadGzipFile):
+        mc._decompress_gzip_bounded(truncated)
+
+
+def test_redirect_handler_closes_fp_bounds_body_and_validates_ports():
+    import urllib.request
+
+    class FakeFP:
+        def __init__(self, body=b""):
+            self._buf = body
+            self._pos = 0
+            self.closed = False
+
+        def read(self, n=-1):
+            if self._pos >= len(self._buf):
+                return b""
+            end = len(self._buf) if n < 0 else self._pos + n
+            chunk = self._buf[self._pos : end]
+            self._pos = end
+            return chunk
+
+        def close(self):
+            self.closed = True
+
+    handler = mc.StripApiKeyRedirectHandler()
+    # Refused downgrade redirect closes fp instead of leaking it.
+    fp_refused = FakeFP(b"redirect")
+    req = urllib.request.Request("https://api.example.test/a")
+    with pytest.raises(mc.urllib.error.URLError, match="non-HTTPS redirect"):
+        handler.http_error_302(
+            req, fp_refused, 302, "Found", {"location": "http://api.example.test/b"}
+        )
+    assert fp_refused.closed is True
+
+    # Oversized same-origin redirect body is rejected and fp closed.
+    fp_huge = FakeFP(b"x" * (mc.MAX_REDIRECT_BODY_BYTES + 100))
+    handler.parent = type("P", (), {"open": lambda self, r, timeout=None: None})()
+    with pytest.raises(ValueError, match="exceeded"):
+        handler.http_error_302(
+            req, fp_huge, 302, "Found", {"location": "https://api.example.test/b"}
+        )
+    assert fp_huge.closed is True
+
+    # Port 0 and invalid ports are rejected as URLError (never treated as 443).
+    for bad_url in (
+        "https://api.example.test:0/a",
+        "https://api.example.test:99999/a",
+        "https://api.example.test:abc/a",
+    ):
+        with pytest.raises(mc.urllib.error.URLError, match="invalid port"):
+            mc.http_get(bad_url)
+        with pytest.raises(mc.urllib.error.URLError, match="invalid port"):
+            handler.redirect_request(req, None, 302, "Found", {}, bad_url)
+
+
+def test_parse_endpoints_normalizes_non_list_overrides_to_none():
+    for bad_overrides in ({}, {"min_prompt_tokens": 100000}, "none", 42):
+        eps = mc.parse_endpoints(
+            {
+                "data": {
+                    "endpoints": [
+                        _endpoint(
+                            pricing={
+                                "prompt": "0.000001",
+                                "completion": "0.000002",
+                                "overrides": bad_overrides,
+                            }
+                        )
+                    ]
+                }
+            }
+        )
+        assert eps[0]["pricing"]["overrides"] is None
+
+
+def test_exclude_free_drops_colon_free_id_in_build_candidates_before_endpoints():
+    args = make_args(no_zdr=True, exclude_free=True, min_context=0)
+    models = [
+        make_model(
+            id="nvidia/nemotron:free", pricing={"prompt": "0", "completion": "0"}
+        ),
+        make_model(id="acme/bare-zero", pricing={"prompt": "0", "completion": "0"}),
+    ]
+    filtered = []
+    cands, dropped = mc.build_candidates(models, args, {}, set(), filtered)
+    assert [c["id"] for c in cands] == ["acme/bare-zero"]
+    assert dropped == {"free": 1}
+    assert filtered == [
+        {
+            "id": "nvidia/nemotron:free",
+            "name": "Acme: Model A",
+            "reasons": ["free"],
+        }
+    ]
+
+
+def test_empty_discount_pool_with_unrelated_endpoint_drop_still_reports_filter_miss(
+    monkeypatch, capsys
+):
+    args = make_args(no_zdr=True, discount=True, min_context=0)
+    models = [make_model(id="acme/healthy-nodisc"), make_model(id="acme/dead-ep")]
+    monkeypatch.setattr(
+        mc,
+        "fetch_openrouter_frontend",
+        lambda a: mc.FrontendResult(
+            ({}, set(), set(), set(), {}, set(), []), None, None
+        ),
+    )
+    endpoints = {
+        "acme/healthy-nodisc": [
+            _endpoint(
+                provider_name="Acme",
+                tag="acme",
+                pricing={"prompt": 1e-6, "completion": 2e-6, "discount": 0.0},
+            )
+        ],
+        "acme/dead-ep": [],
+    }
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: endpoints[mid])
+    monkeypatch.setattr(mc, "fetch_quality_catalog", lambda a: None)
+    assert mc.run(args, models, False) == 2
+    err = capsys.readouterr().err
+    assert "no models satisfy the filters" in err
+    assert "no models after the endpoint stage" not in err
+
+
+def test_build_catalog_normalizes_nonpositive_endpoint_context_to_null():
+    args = make_args(no_zdr=True, min_context=0)
+    models = [make_model(id="acme/a")]
+    cands, dropped = mc.build_candidates(models, args, {}, set())
+    mc.compute_scores(cands, args, {})
+    cands[0]["endpoints"] = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(context_length=0, max_prompt_tokens=-5),
+                    _endpoint(context_length=128000, max_prompt_tokens=64000),
+                ]
+            }
+        }
+    )
+    cat = mc.build_catalog(args, models, cands, dropped, [], {}, {}, None, {}, {})
+    assert cat["models"][0]["endpoints"][0]["context_length"] is None
+    assert cat["models"][0]["endpoints"][0]["max_prompt_tokens"] is None
+    assert cat["models"][0]["endpoints"][1]["context_length"] == 128000
+    # Cached/in-memory candidate endpoints remain unmutated.
+    assert cands[0]["endpoints"][0]["context_length"] == 0

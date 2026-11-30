@@ -873,3 +873,116 @@ def test_v2_and_versionless_histories_are_usable():
     versionless = make_diff_history()
     assert gh.usable_history(versionless) is versionless
     assert gh.usable_history("garbage") == {}
+
+
+def test_future_dated_prev_highlights_is_not_reused(monkeypatch, tmp_path):
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text(json.dumps(make_diff_catalog()))
+    future_prev = tmp_path / "prev.json"
+    future_ts = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)
+    ).isoformat()
+    future_prev.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at": future_ts,
+                "source": "openrouter",
+                "sections": {
+                    "week": "stale",
+                    "intelligence": "stale",
+                    "prices": "stale",
+                },
+            }
+        )
+    )
+    out = tmp_path / "out.json"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert (
+        gh.main(
+            [
+                "--catalog",
+                str(catalog_path),
+                "--history",
+                str(_write_empty_history(tmp_path)),
+                "--prev-highlights",
+                str(future_prev),
+                "--output",
+                str(out),
+            ]
+        )
+        == 0
+    )
+    written = json.loads(out.read_text())
+    assert written["source"] == "fallback"
+    assert written["sections"]["week"] != "stale"
+
+
+def test_post_chat_and_fetch_json_refuse_cross_origin_and_http_redirects(monkeypatch):
+    import urllib.error
+    import urllib.request
+    import http_safety
+
+    seen = []
+
+    import io
+
+    class FakeResp:
+        headers = {}
+
+        def __init__(self, url, body):
+            self._url = url
+            self._bio = io.BytesIO(body)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def geturl(self):
+            return self._url
+
+        def read(self, n=-1):
+            return self._bio.read(n)
+
+    def fake_build_opener(*handlers):
+        seen.append(handlers)
+
+        class Opener:
+            def open(self, req, timeout=None):
+                seen.append(("req", req, timeout))
+                return FakeResp(req.full_url, b'{"ok": true}')
+
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+
+    # Exercise actual _post_chat production path
+    res = gh._post_chat("m", {"messages": []}, "secret-key")
+    assert res == {"ok": True}
+    post_handler = next(
+        h for h in seen[0] if isinstance(h, http_safety.HTTPSRedirectHandler)
+    )
+    assert post_handler.allow_cross_origin is False
+    post_req = seen[1][1]
+    assert post_req.get_header("Authorization") == "Bearer secret-key"
+    assert post_req.get_method() == "POST"
+    # Same-origin POST redirect, cross-origin redirect, and HTTP downgrade are all refused.
+    for dest in (
+        "https://openrouter.ai/api/v1/other",
+        "https://evil.test/steal",
+        "http://openrouter.ai/api",
+    ):
+        with pytest.raises(urllib.error.URLError):
+            post_handler.redirect_request(post_req, None, 302, "Found", {}, dest)
+
+    # Exercise actual _fetch_json production path
+    seen.clear()
+    res2 = gh._fetch_json(gh.CATALOG_MODELS_URL)
+    assert res2 == {"ok": True}
+    get_handler = next(
+        h for h in seen[0] if isinstance(h, http_safety.HTTPSRedirectHandler)
+    )
+    assert get_handler.allow_cross_origin is True
+    assert gh._num(10**400) is None

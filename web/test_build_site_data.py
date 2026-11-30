@@ -1297,22 +1297,28 @@ def test_validate_history_happy_and_rejections():
         bsd.validate_history(bad)
 
 
-def test_main_writes_history_from_malformed_prev(tmp_path):
+def test_main_rejects_malformed_prev_history_instead_of_wiping(tmp_path, capsys):
+    # An existing malformed history-prev.json (e.g. a corrupt HTTP 200 body)
+    # must fail loudly rather than collapsing 10 days of live history to 1 day.
     prev_file = tmp_path / "history-prev.json"
     prev_file.write_text("{not json")
     catalog_file = tmp_path / "catalog-raw.json"
     catalog_file.write_text(json.dumps(make_catalog()))
     argv, out = catalog_argv(tmp_path, catalog_file)
     argv += ["--history-prev-file", str(prev_file)]
-    assert bsd.main(argv) == 0
-    history_path = out.parent / "history.json"
-    written = json.loads(history_path.read_text())
+    assert bsd.main(argv) == 1
+    assert "error:" in capsys.readouterr().err
+    assert not out.exists()
+    assert not (out.parent / "history.json").exists()
+
+    # A missing (404 first-run) prev file still starts fresh cleanly.
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    argv_missing, out_missing = catalog_argv(fresh_dir, catalog_file)
+    argv_missing += ["--history-prev-file", str(tmp_path / "absent.json")]
+    assert bsd.main(argv_missing) == 0
+    written = json.loads((out_missing.parent / "history.json").read_text())
     assert list(written["snapshots"]) == ["2026-09-02"]
-    assert written["snapshots"]["2026-09-02"]["pool_ids"] == [
-        "acme/model-a",
-        "acme/small",
-    ]
-    assert out.exists()  # data.json still written
 
 
 def test_main_history_prev_requires_catalog(tmp_path, capsys):
@@ -3099,3 +3105,145 @@ def test_build_data_preserves_preferred_effort_fields_across_priorities_and_sche
     assert data["schedules"][0]["preferred_effort"] == "max"
     assert data["schedules"][0]["effort_basis"] == "unlabeled"
     assert data["schedules"][0]["highest_supported"] == "max"
+
+
+def test_validate_catalog_rejects_nonfinite_endpoint_overrides():
+    doc = make_catalog_with_new_fields()
+    doc["models"][0]["endpoints"][0]["pricing"]["overrides"] = [
+        {"min_prompt_tokens": 100000, "prompt": float("nan")}
+    ]
+    with pytest.raises(ValueError, match="non-finite"):
+        bsd.validate_catalog(doc)
+
+
+def test_validate_catalog_rejects_zero_and_out_of_context_tiers():
+    doc = make_catalog()
+    doc["models"][0]["context"] = 1_000_000
+    doc["models"][0]["pricing"]["tiers"] = [
+        {
+            "min_prompt_tokens": 0,
+            "input_per_1m": 1.0,
+            "output_per_1m": 2.0,
+            "blended_per_1m": 1.25,
+        }
+    ]
+    with pytest.raises(ValueError, match="positive integer"):
+        bsd.validate_catalog(doc)
+    doc["models"][0]["pricing"]["tiers"][0]["min_prompt_tokens"] = 1_000_000
+    with pytest.raises(ValueError, match="below context"):
+        bsd.validate_catalog(doc)
+
+
+def test_validate_catalog_validates_models_and_filtered_ids_and_huge_ints():
+    doc = make_catalog()
+    doc["models"][0]["id"] = "acme/../evil"
+    doc["rankings"] = {
+        k: ["acme/../evil", "acme/model-b"] for k in ("balanced", "price", "quality")
+    }
+    with pytest.raises(ValueError, match="id looks wrong"):
+        bsd.validate_catalog(doc)
+    doc2 = make_catalog()
+    doc2["filtered"] = [{"id": "acme/bad?x=1", "name": "Bad", "reasons": ["context"]}]
+    with pytest.raises(ValueError, match="id looks wrong"):
+        bsd.validate_catalog(doc2)
+    assert bsd._is_number(10**400) is False
+    assert bsd._is_aa_value(10**400) is False
+
+
+def test_build_data_preserves_steering_on_v4_rows_and_strips_reasoning():
+    steering = {"model": "acme/model-a", "provider": {"order": ["a"]}}
+    rows = {
+        p: [
+            dict(
+                make_row(model="acme/model-a"),
+                steering=steering,
+                reasoning={
+                    "default_effort": "high",
+                    "supported_efforts": ["high"],
+                    "depths": [],
+                },
+            )
+        ]
+        for p in bsd.PRIORITIES
+    }
+    nonzdr = {
+        p: [
+            dict(
+                make_row(model="acme/model-a"),
+                steering=steering,
+                reasoning={
+                    "default_effort": "high",
+                    "supported_efforts": ["high"],
+                    "depths": [],
+                },
+            )
+        ]
+        for p in bsd.PRIORITIES
+    }
+    data = bsd.build_data("openrouter/acme/model-a", rows, nonzdr_priorities=nonzdr)
+    for p in bsd.PRIORITIES:
+        assert data["priorities"][p][0]["steering"] == steering
+        assert data["priorities_nonzdr"][p][0]["steering"] == steering
+        assert "reasoning" not in data["priorities"][p][0]
+        assert "reasoning" not in data["priorities_nonzdr"][p][0]
+
+
+def test_history_prev_hardening_rejects_nan_corrupt_version_and_total_wipe(
+    tmp_path, capsys
+):
+    catalog_file = tmp_path / "catalog-raw.json"
+    catalog_file.write_text(json.dumps(make_catalog()))
+
+    # 1. NaN inside history-prev.json fails via strict parse_constant.
+    nan_prev = tmp_path / "nan-prev.json"
+    nan_prev.write_text(
+        '{"schema_version": 7, "snapshots": {"2026-08-26": {"aa": {"a/b": NaN}}}}'
+    )
+    d1 = tmp_path / "d1"
+    d1.mkdir()
+    argv1, out1 = catalog_argv(d1, catalog_file)
+    assert bsd.main(argv1 + ["--history-prev-file", str(nan_prev)]) == 1
+    assert not out1.exists()
+
+    # 2. Non-numeric quality/blended in tabs fails _has_snapshot_shape.
+    bad_snap = make_history_snapshot("2026-08-26", "2026-08-26T09:15:00+00:00")
+    bad_snap["tabs"]["balanced"][0]["blended"] = "not-a-number"
+    assert bsd._has_snapshot_shape(bad_snap) is False
+
+    # 3. Non-empty prev["snapshots"] where zero snapshots survive fails closed
+    # instead of silently overwriting 10-day history with 1 snapshot.
+    all_corrupt = tmp_path / "all-corrupt.json"
+    all_corrupt.write_text(
+        json.dumps(
+            {
+                "schema_version": bsd.HISTORY_SCHEMA_VERSION,
+                "snapshots": {"2026-08-26": bad_snap},
+            }
+        )
+    )
+    d2 = tmp_path / "d2"
+    d2.mkdir()
+    argv2, out2 = catalog_argv(d2, catalog_file)
+    assert bsd.main(argv2 + ["--history-prev-file", str(all_corrupt)]) == 1
+    assert "zero survived" in capsys.readouterr().err
+    assert not out2.exists()
+
+    # 4. Corrupt schema_version (0 or future version 99) fails closed.
+    for bad_ver in (0, 99, True):
+        bad_ver_file = tmp_path / f"ver-{bad_ver}.json"
+        bad_ver_file.write_text(
+            json.dumps({"schema_version": bad_ver, "snapshots": {}})
+        )
+        d3 = tmp_path / f"d3-{bad_ver}"
+        d3.mkdir()
+        argv3, out3 = catalog_argv(d3, catalog_file)
+        assert bsd.main(argv3 + ["--history-prev-file", str(bad_ver_file)]) == 1
+        assert not out3.exists()
+
+    # 5. Failing validation/serialization never truncates an existing output file.
+    d4 = tmp_path / "d4"
+    d4.mkdir()
+    argv4, out4 = catalog_argv(d4, catalog_file)
+    out4.write_text('{"existing": true}\n')
+    assert bsd.main(argv4 + ["--history-prev-file", str(all_corrupt)]) == 1
+    assert out4.read_text() == '{"existing": true}\n'

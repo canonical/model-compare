@@ -1458,3 +1458,132 @@ def test_cli_skips_merged_map_without_upstream(tmp_path):
     assert not (out / bla.MERGED_NAME).exists()
     status = json.loads((out / bla.STATUS_NAME).read_text())
     assert status["merged"]["status"] == "skipped"
+
+
+def test_parse_upstream_rejects_nan_and_huge_ints_do_not_crash():
+    base = {
+        f"m/{i}": {"input_cost_per_token": 1e-6}
+        for i in range(bla.MIN_UPSTREAM_ENTRIES)
+    }
+    raw_nan = (
+        json.dumps(base).encode()[:-1]
+        + b', "openrouter/a/b": {"input_cost_per_token": NaN}}'
+    )
+    assert bla.parse_upstream(raw_nan) is None
+    assert bla._numeric(10**400) is False
+    assert bla._same_price(1e-6, 10**400) is False
+    assert bla._token_bound(10**400) is None
+    with pytest.raises(ValueError):
+        bla.serialize_compact({"a": float("nan")})
+
+
+def test_build_steering_prefers_live_endpoint_on_duplicate_tag():
+    catalog = _basic_catalog()
+    model = catalog["models"][0]
+    live_tag = model["steering"]["provider"]["order"][0]
+    dead_dup = dict(model["endpoints"][0], tag=live_tag, status=-2, quantization="int4")
+    live_ep = dict(model["endpoints"][0], tag=live_tag, status=0, quantization="fp8")
+    model["endpoints"] = [dead_dup, live_ep]
+    card, warnings = bla.build_rate_card(catalog)
+    steering = bla.build_steering(
+        catalog, bla.serialize_readable(card), "deadbee", warnings
+    )
+    entry = steering["openrouter/" + model["id"]]
+    assert entry["provider_strict"]["quantizations"] == ["fp8"]
+
+
+def test_build_steering_disambiguates_duplicate_live_endpoints_on_same_tag():
+    catalog = _basic_catalog()
+    model = catalog["models"][0]
+    live_tag = model["steering"]["provider"]["order"][0]
+    base = model["pricing"]["base"]
+    # Two LIVE (status == 0) endpoints share order[0]: the first is sub-default
+    # int4 with wrong price and lacks reasoning_effort; the second is the real
+    # fp8 baseline supporting reasoning_effort.
+    sub_dup = dict(
+        model["endpoints"][0],
+        tag=live_tag,
+        status=0,
+        quantization="int4",
+        pricing={"prompt": 1e-9, "completion": 1e-9},
+        supported_parameters=["tools"],
+    )
+    real_ep = dict(
+        model["endpoints"][0],
+        tag=live_tag,
+        status=0,
+        quantization="fp8",
+        pricing={
+            "prompt": base["input_per_1m"] / 1_000_000.0,
+            "completion": base["output_per_1m"] / 1_000_000.0,
+        },
+        supported_parameters=["tools", "reasoning_effort"],
+    )
+    other_ep = dict(
+        model["endpoints"][0],
+        tag="other/fp8",
+        status=0,
+        quantization="fp8",
+        supported_parameters=["tools"],
+    )
+    model["endpoints"] = [sub_dup, real_ep, other_ep]
+    model["steering"]["provider"]["order"] = ["other/fp8", live_tag]
+    # Also test provider_reasoning picks min tier (0) even if incapable live dup appears last.
+    model["endpoints"] = [real_ep, sub_dup, other_ep]
+    card, warnings = bla.build_rate_card(catalog)
+    steering = bla.build_steering(
+        catalog, bla.serialize_readable(card), "deadbee", warnings
+    )
+    entry = steering["openrouter/" + model["id"]]
+    # Because live_tag has a live endpoint supporting reasoning_effort (tier 0),
+    # provider_reasoning must put live_tag ahead of other/fp8 (tier 2).
+    assert entry["provider_reasoning"]["order"][0] == live_tag
+    # Now put live_tag as order[0] with sub_dup FIRST to verify strict quantization disambiguates.
+    model["steering"]["provider"]["order"] = [live_tag, "other/fp8"]
+    model["endpoints"] = [sub_dup, real_ep, other_ep]
+    steering2 = bla.build_steering(
+        catalog, bla.serialize_readable(card), "deadbee", warnings
+    )
+    assert steering2["openrouter/" + model["id"]]["provider_strict"][
+        "quantizations"
+    ] == ["fp8"]
+
+
+def test_main_fails_loudly_on_corrupt_existing_prev_artifacts(tmp_path):
+    catalog = _basic_catalog()
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(json.dumps(catalog))
+    bad_prev = tmp_path / "prev-merged.json"
+    bad_prev.write_text("<html>503</html>")
+    with pytest.raises(RuntimeError, match="prev-merged is not valid JSON"):
+        bla.main(
+            [
+                "--catalog",
+                str(cat_path),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--revision",
+                "deadbee",
+                "--upstream-status",
+                "failed",
+                "--prev-merged",
+                str(bad_prev),
+            ]
+        )
+    bad_status = tmp_path / "prev-status.json"
+    bad_status.write_text("{corrupt")
+    with pytest.raises(RuntimeError, match="prev-status is not valid JSON"):
+        bla.main(
+            [
+                "--catalog",
+                str(cat_path),
+                "--output-dir",
+                str(tmp_path / "out2"),
+                "--revision",
+                "deadbee",
+                "--upstream-status",
+                "failed",
+                "--prev-status",
+                str(bad_status),
+            ]
+        )
