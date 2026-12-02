@@ -177,6 +177,7 @@ CATALOG_DROP_REASONS = (
     "safety retention",
     "modality",
     "tool calling",
+    "text generation",
     "expired",
     "age",
     "reasoning effort",
@@ -191,6 +192,39 @@ CATALOG_DROP_REASONS = (
 ENDPOINT_DROP_REASONS = (
     "no_baseline_eligible_endpoint",
     "endpoint_fetch_failed",
+)
+
+# OpenRouter parameters that imply a model can emit generated text. The
+# tool-calling gate already requires tools/tool_choice, but a constrained-
+# decoding model can advertise only tool controls and still never return
+# content (scaledown/toolcall:free). Require at least one generation parameter
+# as well; the set covers the live parameter universe minus the tool-only
+# controls (tools, tool_choice, parallel_tool_calls, web_search_options).
+TEXT_GENERATION_PARAMETERS = frozenset(
+    {
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "top_a",
+        "min_p",
+        "stop",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "logit_bias",
+        "logprobs",
+        "top_logprobs",
+        "response_format",
+        "structured_outputs",
+        "prediction",
+        "reasoning",
+        "include_reasoning",
+        "reasoning_effort",
+        "verbosity",
+    }
 )
 
 PAREN_RE = re.compile(r"\([^)]*\)")
@@ -681,8 +715,9 @@ def parse_endpoints(payload) -> list[dict]:
     per-entry shape are dropped, and the parse keeps `status` as-is (the
     caller filters). It also keeps the endpoint's own capability metadata
     (`supported_parameters`, `max_prompt_tokens`, `context_length`) so the
-    baseline gate can require the quoted endpoint to support tools and the
-    requested context window, not just the model as a whole. Non-positive
+    baseline gate can require the quoted endpoint to support tools, advertise
+    a text-generation parameter, and fit the requested context window, not just
+    the model as a whole. Non-positive
     integer context claims are preserved so the capability gate fails closed
     instead of treating them as unknown.
     """
@@ -1171,6 +1206,21 @@ def endpoint_policy_allowed(
     return True
 
 
+def supports_text_generation(params) -> bool:
+    """True iff a supported_parameters list advertises text generation.
+
+    Tool controls alone describe a constrained-decoding model that only
+    returns tool calls; at least one non-tool generation parameter is needed
+    before the model can produce the text a coding agent consumes.
+    """
+    if not isinstance(params, (list, tuple, set, frozenset)):
+        return False
+    return any(
+        isinstance(param, str) and param in TEXT_GENERATION_PARAMETERS
+        for param in params
+    )
+
+
 def _endpoint_capabilities_ok(endpoint, args) -> bool:
     """Whether the endpoint advertises the tools/context the run requires.
 
@@ -1180,12 +1230,19 @@ def _endpoint_capabilities_ok(endpoint, args) -> bool:
     back to the model-level gate (the model already passed it). Any present
     non-positive context claim fails closed, and both max_prompt_tokens and
     context_length must satisfy min_context when present.
+
+    The endpoint must also advertise a generation parameter when its
+    supported_parameters list is present and non-empty: a tool-call-only
+    constrained-decoding endpoint can never return content, so it is not
+    quoted even under --no-require-tools.
     """
-    if not getattr(args, "no_require_tools", True):
-        params = endpoint.get("supported_parameters")
-        if isinstance(params, list) and (
+    params = endpoint.get("supported_parameters")
+    if isinstance(params, (list, tuple, set, frozenset)):
+        if not getattr(args, "no_require_tools", True) and (
             "tools" not in params or "tool_choice" not in params
         ):
+            return False
+        if params and not supports_text_generation(params):
             return False
     min_context = getattr(args, "min_context", 0)
     for key in ("max_prompt_tokens", "context_length"):
@@ -1285,7 +1342,8 @@ def baseline_eligible(
     only with --flex; priority/ultrafast/unknown never), it is live
     (status == 0), not a variant, passes the schedule gate, advertises the
     capabilities the run requires (tool calling unless --no-require-tools;
-    enough prompt context when --min-context is above zero), is ZDR-compliant
+    text generation whenever supported_parameters is non-empty; enough prompt
+    context when --min-context is above zero), is ZDR-compliant
     when a ZDR policy is supplied (``model_id`` + ``zdr_policy``; see
     endpoint_zdr_allowed), passes the frontend-reported endpoint policy when
     supplied (``endpoint_policy``; see endpoint_policy_allowed), and then
@@ -1299,9 +1357,11 @@ def baseline_eligible(
 
     The capability checks use the endpoint's own metadata when the API
     supplies it. A missing ``supported_parameters`` list falls back to the
-    model-level gate (the model already passed build_candidates' tool
-    filter); a present list without "tools"/"tool_choice" rejects the
-    endpoint. The context check uses ``max_prompt_tokens`` when present,
+    model-level gate (the model already passed build_candidates' tool and
+    text-generation filters); a present list without "tools"/"tool_choice"
+    rejects the endpoint when tools are required, and a non-empty list
+    without any TEXT_GENERATION_PARAMETERS entry rejects it unconditionally
+    even under ``--no-require-tools``. The context check uses ``max_prompt_tokens`` when present,
     else ``context_length``; an endpoint that advertises less than
     ``--min-context`` cannot serve the requested prompt and is rejected.
     Unknown context metadata is allowed: the model-level filter already
@@ -6251,10 +6311,20 @@ def build_candidates(
             drop("modality", model_id, safe_name)
             continue
         raw_params = model.get("supported_parameters")
-        params = raw_params if isinstance(raw_params, (list, tuple, set)) else []
+        params = (
+            raw_params if isinstance(raw_params, (list, tuple, set, frozenset)) else []
+        )
         tool_calling = "tools" in params and "tool_choice" in params
         if require_tools and not tool_calling:
             drop("tool calling", model_id, safe_name)
+            continue
+        # A constrained-decoding model can advertise the tool controls
+        # without any way to emit text; it is never usable by a coding agent,
+        # even when --no-require-tools relaxes the tool gate. Missing/empty
+        # model metadata is left for the endpoint-level check when the endpoint
+        # supplies its own parameter list.
+        if params and not supports_text_generation(params):
+            drop("text generation", model_id, safe_name)
             continue
         expiry = parse_iso_datetime(model.get("expiration_date"))
         expired = bool(expiry and expiry < datetime.now(timezone.utc))
@@ -8619,7 +8689,10 @@ def parse_args(argv=None):
     filters.add_argument(
         "--no-require-tools",
         action="store_true",
-        help="do not require tool-calling support (coding agents want it)",
+        help=(
+            "do not require tool-calling support (coding agents want it); "
+            "tool-call-only models are still dropped"
+        ),
     )
     filters.add_argument(
         "--exclude-free",

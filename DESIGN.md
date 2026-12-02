@@ -9,7 +9,8 @@ How the tool works under the hood. End-user docs are in the
    the same endpoint used by
    [openrouterlist](https://github.com/jvrck/openrouterlist). Provides the
    catalog: per-token input/output prices, context window, listing date,
-   supported parameters (used for the tool-calling check) and modality info.
+   supported parameters (used for the tool-calling and text-generation
+   checks) and modality info.
 2. **Artificial Analysis** — the [AA intelligence index](https://artificialanalysis.ai/models),
    a 0–100 composite of reasoning/coding/knowledge benchmarks. AA returns
    one row per measured reasoning-effort variant, so the index is per effort;
@@ -94,9 +95,11 @@ changes.
 ## What gets filtered out
 
 Below-minimum context, non-text outputs (image/audio), listings without
-tool-calling support (`--no-require-tools` to relax), unparseable/negative
-prices, expired listings, `:batch` variants (asynchronous completion — no
-good for interactive agents; `--include-batch` to keep them), models without
+tool-calling support (`--no-require-tools` to relax), tool-call-only listings
+that advertise no text-generation parameter (constrained-decoding models that
+never return content), unparseable/negative prices, expired listings,
+`:batch` variants (asynchronous completion — no good for interactive agents;
+`--include-batch` to keep them), models without
 a zero-data-retention (ZDR) endpoint by default (`--no-zdr` to consider
 everything), (with `--exclude-free`) zero-priced/free candidates (including
 rate-limited `:free` listings), and (with
@@ -104,9 +107,11 @@ rate-limited `:free` listings), and (with
 
 The baseline endpoint must also carry the capability the model advertised:
 when the endpoint's own `supported_parameters` list omits `tools` or
-`tool_choice`, it is not quoted while tools are required; when either its
-`max_prompt_tokens` or its `context_length` is non-positive or below
-`--min-context`, it cannot serve the requested prompt and is not quoted.
+`tool_choice`, it is not quoted while tools are required; when that list
+advertises no text-generation parameter, it is not quoted even under
+`--no-require-tools`, because a tool-call-only endpoint never returns content;
+when either its `max_prompt_tokens` or its `context_length` is non-positive or
+below `--min-context`, it cannot serve the requested prompt and is not quoted.
 Missing endpoint metadata falls back to the model-level check. The
 `max_prompt_tokens` rule is deliberately stricter than the catalog context
 filter: `context_length` is prompt plus completion capacity, so an endpoint
@@ -897,8 +902,9 @@ the tool counts internally:
 
 ```
 malformed id, context, pricing, schedule, free, batch, no discount, not ZDR,
-safety retention, modality, tool calling, expired, age, reasoning effort,
-no quality, no_baseline_eligible_endpoint, endpoint_fetch_failed
+safety retention, modality, tool calling, text generation, expired, age,
+reasoning effort, no quality, no_baseline_eligible_endpoint,
+endpoint_fetch_failed
 ```
 
 `no quality` is produced by `--require-quality` after quality resolution, so
