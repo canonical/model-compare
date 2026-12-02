@@ -93,7 +93,7 @@ def make_model(**overrides):
         "context_length": 2_000_000,
         "pricing": {"prompt": "0.000001", "completion": "0.000002"},
         "architecture": {"modality": "text->text"},
-        "supported_parameters": ["tools", "tool_choice"],
+        "supported_parameters": ["tools", "tool_choice", "temperature"],
         "created": 0,
     }
     model.update(overrides)
@@ -1131,6 +1131,8 @@ def test_catalog_drop_reasons_constant():
     reasons = mc.CATALOG_DROP_REASONS
     assert "schedule" in reasons
     assert reasons.index("schedule") == reasons.index("pricing") + 1
+    assert "text generation" in reasons
+    assert reasons == bsd.CATALOG_DROP_REASONS
 
 
 def test_windowed_model_reports_raw_top_level_prices():
@@ -1441,11 +1443,41 @@ def test_parse_endpoints_keeps_endpoint_capabilities():
 def test_baseline_eligible_requires_tools_on_endpoint():
     args = make_args(no_require_tools=False)
     without_tools = _endpoint(supported_parameters=["temperature", "top_p"])
-    with_tools = _endpoint(supported_parameters=["tools", "tool_choice"])
+    with_tools = _endpoint(supported_parameters=["tools", "tool_choice", "temperature"])
     assert not mc.baseline_eligible(without_tools, "fp8", "z-ai", args)
     assert mc.baseline_eligible(with_tools, "fp8", "z-ai", args)
     # Missing endpoint metadata falls back to the model-level gate.
     assert mc.baseline_eligible(_endpoint(), "fp8", "z-ai", args)
+
+
+def test_baseline_eligible_rejects_tool_call_only_endpoint():
+    tool_call_only = _endpoint(supported_parameters=["tools", "tool_choice"])
+    generating = _endpoint(supported_parameters=["tools", "tool_choice", "max_tokens"])
+    empty_params = _endpoint(supported_parameters=[])
+    for relaxed in (False, True):
+        args = make_args(no_require_tools=relaxed)
+        # A constrained-decoding endpoint advertises the tool controls but no
+        # generation parameter; it can never return text, so it must not be
+        # quoted even when tool support itself is optional.
+        assert not mc.baseline_eligible(tool_call_only, "fp8", "z-ai", args)
+        assert not mc.baseline_eligible(
+            _endpoint(supported_parameters=("tools", "tool_choice")),
+            "fp8",
+            "z-ai",
+            args,
+        )
+        assert not mc.baseline_eligible(
+            _endpoint(supported_parameters=frozenset({"tools", "tool_choice"})),
+            "fp8",
+            "z-ai",
+            args,
+        )
+        assert mc.baseline_eligible(generating, "fp8", "z-ai", args)
+        # Explicit empty parameter list fails the tool check when required and
+        # passes when tools are relaxed.
+        assert mc.baseline_eligible(empty_params, "fp8", "z-ai", args) is relaxed
+        # Missing endpoint metadata falls back to the model-level gate.
+        assert mc.baseline_eligible(_endpoint(), "fp8", "z-ai", args)
 
 
 def test_baseline_eligible_requires_endpoint_context_floor():
@@ -1554,6 +1586,33 @@ def test_derive_default_precision_ignores_sub_floor_context():
         ),
     ]
     assert mc.derive_default_precision(eps, "qwen", args=args) == "fp8"
+
+
+def test_derive_default_precision_and_steering_exclude_tool_call_only_endpoint():
+    args = make_args(no_require_tools=True)
+    eps = [
+        _endpoint(
+            provider_name="Cheap",
+            tag="cheap/bf16",
+            quantization="bf16",
+            supported_parameters=["tools", "tool_choice"],
+            pricing={"prompt": "0.0000001", "completion": "0.0000002"},
+        ),
+        _endpoint(
+            provider_name="Acme",
+            tag="acme/fp8",
+            quantization="fp8",
+            supported_parameters=["tools", "tool_choice", "temperature"],
+            pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+        ),
+    ]
+    default_precision = mc.derive_default_precision(eps, "acme", args=args)
+    assert default_precision == "fp8"
+    flags = [mc.baseline_eligible(ep, default_precision, "acme", args) for ep in eps]
+    assert flags == [False, True]
+    steering = mc.build_steering("acme/model-a", eps, flags, default_precision, args)
+    assert steering["provider"]["order"] == ["acme/fp8"]
+    assert steering["provider"]["ignore"] == ["cheap/bf16"]
 
 
 def test_baseline_eligible_rejects_empty_tag():
@@ -3572,6 +3631,30 @@ def test_pool_accounting_balances_with_endpoint_drops(monkeypatch, capsys):
         bsd.validate_catalog(doc)
 
 
+def test_run_catalog_text_generation_drop_passes_site_validator(monkeypatch, capsys):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    models = [
+        make_model(id="z-ai/glm", name="Z.AI: GLM"),
+        make_model(
+            id="scaledown/toolcall:free",
+            name="ScaleDown: Toolcall (free)",
+            supported_parameters=["tool_choice", "tools"],
+        ),
+    ]
+    _stub_endpoint_pipeline(monkeypatch, models, {"z-ai/glm": _endpoint_stage_eps()})
+    assert mc.run(make_args(min_context=0, catalog=True), models, False) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["pool"]["dropped"]["text generation"] == 1
+    assert doc["filtered"] == [
+        {
+            "id": "scaledown/toolcall:free",
+            "name": "ScaleDown: Toolcall (free)",
+            "reasons": ["text generation"],
+        }
+    ]
+    bsd.validate_catalog(doc)
+
+
 def test_catalog_schema_versions_are_in_lockstep():
     assert mc.VERSION == "0.7.13"
     assert mc.CATALOG_QUALITY_SCHEMA_VERSION == mc.CATALOG_SCHEMA_VERSION == 6
@@ -3834,7 +3917,77 @@ def test_apply_endpoint_pricing_skips_endpoint_without_tools(monkeypatch):
                         provider_name="Acme",
                         tag="acme/fp8",
                         quantization="fp8",
+                        supported_parameters=["tools", "tool_choice", "temperature"],
+                        pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+                    ),
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps)
+    models = [make_model(id="acme/a", name="Acme: A")]
+    candidates, dropped = mc.build_candidates(
+        models, args, {}, {"acme/a"}, [], zdr_strict_ids={"acme/a"}
+    )
+    assert dropped == {}
+    candidates, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert extra == {}
+    cand = candidates[0]
+    assert cand["price_in"] == pytest.approx(0.2)
+    assert cand["price_out"] == pytest.approx(0.4)
+    assert cand["steering"]["provider"]["order"] == ["acme/fp8"]
+
+
+def test_apply_endpoint_pricing_drops_tool_call_only_endpoint(monkeypatch):
+    # The model-level aggregate advertises a generation parameter, but its
+    # only endpoint is a constrained-decoding one that never returns content.
+    args = make_args(min_context=0, no_require_tools=False)
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp8",
+                        quantization="fp8",
                         supported_parameters=["tools", "tool_choice"],
+                        pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+                    )
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps)
+    models = [make_model(id="acme/a", name="Acme: A")]
+    candidates, dropped = mc.build_candidates(
+        models, args, {}, {"acme/a"}, [], zdr_strict_ids={"acme/a"}
+    )
+    assert dropped == {}
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert survivors == []
+    assert extra == {"no_baseline_eligible_endpoint": 1}
+
+
+def test_apply_endpoint_pricing_skips_tool_call_only_endpoint_when_relaxed(
+    monkeypatch,
+):
+    args = make_args(min_context=0, no_require_tools=True)
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Cheap",
+                        tag="cheap/fp8",
+                        quantization="fp8",
+                        supported_parameters=["tools", "tool_choice"],
+                        pricing={"prompt": "0.0000001", "completion": "0.0000002"},
+                    ),
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp8",
+                        quantization="fp8",
+                        supported_parameters=["tools", "tool_choice", "temperature"],
                         pricing={"prompt": "0.0000002", "completion": "0.0000004"},
                     ),
                 ]
@@ -5533,6 +5686,130 @@ def test_build_candidates_requires_tools_when_asked():
     )
     assert candidates == []
     assert dropped["tool calling"] == 1
+
+
+def test_build_candidates_drops_tool_call_only_model():
+    models = [make_model(supported_parameters=["tools", "tool_choice"])]
+    filtered = []
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(no_require_tools=False),
+        {},
+        {"acme/model-a"},
+        filtered,
+        zdr_strict_ids={"acme/model-a"},
+    )
+    assert candidates == []
+    assert dropped["text generation"] == 1
+    assert filtered == [
+        {
+            "id": "acme/model-a",
+            "name": "Acme: Model A",
+            "reasons": ["text generation"],
+        }
+    ]
+
+
+def test_build_candidates_drops_scaledown_toolcall_issue_54():
+    # Issue #54: a constrained-decoding model that only returns tool calls.
+    models = [
+        make_model(
+            id="scaledown/toolcall:free",
+            name="ScaleDown: Toolcall (free)",
+            context_length=1_000_000,
+            pricing={"prompt": "0", "completion": "0"},
+            supported_parameters=["tool_choice", "tools"],
+        )
+    ]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(no_require_tools=False),
+        {},
+        {"scaledown/toolcall:free"},
+        zdr_strict_ids={"scaledown/toolcall:free"},
+    )
+    assert candidates == []
+    assert dropped["text generation"] == 1
+
+
+@pytest.mark.parametrize(
+    "generation_param",
+    [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "stop",
+        "response_format",
+        "structured_outputs",
+    ],
+)
+def test_build_candidates_accepts_tool_capable_generation_parameter(
+    generation_param,
+):
+    models = [
+        make_model(supported_parameters=["tools", "tool_choice", generation_param])
+    ]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(no_require_tools=False),
+        {},
+        {"acme/model-a"},
+        zdr_strict_ids={"acme/model-a"},
+    )
+    assert [cand["id"] for cand in candidates] == ["acme/model-a"]
+    assert dropped == {}
+
+
+def test_build_candidates_drops_tool_call_only_model_when_tools_relaxed():
+    models = [make_model(supported_parameters=["tools", "tool_choice"])]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(no_require_tools=True),
+        {},
+        {"acme/model-a"},
+        zdr_strict_ids={"acme/model-a"},
+    )
+    assert candidates == []
+    assert dropped["text generation"] == 1
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        ["tools"],
+        ["parallel_tool_calls"],
+        frozenset({"tools", "tool_choice"}),
+    ],
+)
+def test_build_candidates_drops_non_generating_params_when_tools_relaxed(params):
+    models = [make_model(supported_parameters=params)]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(no_require_tools=True),
+        {},
+        {"acme/model-a"},
+        zdr_strict_ids={"acme/model-a"},
+    )
+    assert candidates == []
+    assert dropped["text generation"] == 1
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ("temperature", False),
+        ([], False),
+        (None, False),
+        (["tools", "tool_choice"], False),
+        (["parallel_tool_calls"], False),
+        (["tools", "tool_choice", "stop"], True),
+        ([123, "temperature"], True),
+        ([123], False),
+        (["Temperature"], False),
+    ],
+)
+def test_supports_text_generation(params, expected):
+    assert mc.supports_text_generation(params) is expected
 
 
 def test_build_candidates_blended_price():

@@ -166,6 +166,7 @@ CATALOG_DROP_REASONS = (
     "safety retention",
     "modality",
     "tool calling",
+    "text generation",
     "expired",
     "age",
     "reasoning effort",

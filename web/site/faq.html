@@ -249,9 +249,13 @@
               wall mid-task.
             </li>
             <li>
-              <strong>Tool calling and prompt context:</strong> the model must
-              support tools, and the endpoint that sets its quote must itself
-              advertise tool calling and accept the requested prompt size.
+              <strong>Tool calling, text generation and prompt context:</strong>
+              the model must support tools and advertise at least one
+              text-generation parameter, and the endpoint that sets its quote
+              must itself advertise both (when it supplies its own parameter
+              list; missing endpoint metadata falls back to the model-level
+              check) and accept the requested prompt size. A tool-call-only
+              constrained-decoding model is never quoted.
             </li>
             <li>
               <strong>Endpoint policy:</strong> BYOK-only endpoints need
@@ -288,7 +292,7 @@
             zero-priced variant of a paid model, not a special Flex, priority,
             or ultrafast service tier, not below the model's baseline precision,
             and able to serve the
-            run's tools and prompt size. It must also pass the endpoint-policy
+            run's tools, return text, and fit the prompt size. It must also pass the endpoint-policy
             gates: a BYOK-only or deranked endpoint can be skipped, and a
             provider that trains on prompts is not ZDR. If the only endpoints
             left are third-party ones with an undisclosed format, or ones with a
