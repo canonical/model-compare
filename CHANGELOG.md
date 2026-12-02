@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.14] - 2026-12-02
+
+### Added
+
+- Tool version is `model-compare 0.7.14`.
+
+### Fixed
+
+- Tool-call-only constrained-decoding models such as
+  `scaledown/toolcall:free` no longer enter the candidate pool or set a
+  quote. A model or baseline endpoint that advertises only `tools` and
+  `tool_choice` without any text-generation parameter is dropped with the
+  new `text generation` reason, even under `--no-require-tools`, so a coding
+  agent cannot be steered to a model that never returns content.
+
 ## [0.7.13] - 2026-11-30
 
 ### Added
