@@ -105,14 +105,14 @@ everything), (with `--exclude-free`) zero-priced/free candidates (including
 rate-limited `:free` listings), and (with
 `--reasoning-effort <effort>`) models that cannot run the selected effort.
 
-The baseline endpoint must also carry the capability the model advertised:
-when the endpoint's own `supported_parameters` list omits `tools` or
-`tool_choice`, it is not quoted while tools are required; when that list
-advertises no text-generation parameter, it is not quoted even under
-`--no-require-tools`, because a tool-call-only endpoint never returns content;
-when either its `max_prompt_tokens` or its `context_length` is non-positive or
-below `--min-context`, it cannot serve the requested prompt and is not quoted.
-Missing endpoint metadata falls back to the model-level check. The
+When tools are required, the model-level prefilter checks for `tools`.
+The endpoint's `supports_tool_choice` flags must both be true for `none` and
+`auto` when the endpoint supplies the map. Older responses can establish
+tool-choice support through `supported_parameters`, with a model-level
+fallback when endpoint capability metadata is missing. Endpoints with a
+nonempty parameter list must advertise text generation even under
+`--no-require-tools`. Both `max_prompt_tokens` and `context_length` must
+be positive and meet `--min-context` when supplied. The
 `max_prompt_tokens` rule is deliberately stricter than the catalog context
 filter: `context_length` is prompt plus completion capacity, so an endpoint
 can advertise a 1M window and still be unable to accept a 1M-token prompt.
@@ -830,7 +830,9 @@ The other per-model additive blocks:
   `/prime`) that disagrees with the field classifies the endpoint as unknown,
   fail-closed.
   The per-model endpoint cache key is
-  `endpoints-v3:<id>`; the stale-annotation read uses the same helper.
+  `endpoints-v5:<id>`. The stale-annotation read uses the same helper.
+- `baseline_precision` — the precision of the endpoint that sets the ranked
+  price, or `null` when it is unknown. The CLI and site show it in `PREC`.
 - `default_precision` — the model-level baseline precision derived from the
   live non-variant endpoints that pass the schedule gate (the maker's own
   best, else the best available). It is not necessarily the precision of the

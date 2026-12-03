@@ -174,15 +174,19 @@
         return pyFixed(d, 0) + "d";
       }
 
-      // PREC badge: default_precision or "n/a", "!" when the routing risk
+      // PREC badge: the quoted endpoint's precision, "!" when the routing risk
       // flag is set. The flag means default OpenRouter routing can land on
       // cheaper sub-default-quantization endpoints, so the ranked price is
       // not the precision you get.
       function fmtPrec(row) {
+        var precision =
+          row.baseline_precision === undefined
+            ? row.default_precision
+            : row.baseline_precision;
         var text =
-          row.default_precision === null || row.default_precision === undefined
+          precision === null || precision === undefined
             ? "n/a"
-            : String(row.default_precision);
+            : String(precision);
         if (row.risk_flag) text += "!";
         return text;
       }
@@ -866,11 +870,20 @@
           };
         });
         if (matches > 1 && baselineTag !== null) {
-          // Disambiguate duplicate live rows sharing baselineTag using
-          // default_precision and baseline pricing before giving up.
+          // Prefer the quoted endpoint when live rows share a tag.
           var narrowed = matchedIndices.slice();
           var defPrec = entry.default_precision;
-          if (
+          var quotePrec = entry.baseline_precision;
+          var byQuote =
+            quotePrec === undefined
+              ? []
+              : narrowed.filter(function (idx) {
+                  var q = entry.endpoints[idx].quantization;
+                  return q === quotePrec || (quotePrec === null && q === "unknown");
+                });
+          if (byQuote.length > 0) {
+            narrowed = byQuote;
+          } else if (
             typeof defPrec === "string" &&
             Object.prototype.hasOwnProperty.call(PRECISION_LADDER, defPrec)
           ) {
