@@ -7,9 +7,9 @@ pytest==9.0.2 \
     --hash=sha256:75186651a92bd89611d1d9fc20f0b4345fd827c41ccd5c299a868a05d70edf11
 
 # iniconfig-2.1.0-py3-none-any.whl / iniconfig-2.1.0.tar.gz
-iniconfig==2.1.0 \
-    --hash=sha256:9deba5723312380e77435581c6bf4935c94cbfab9b1ed33ef8d238ea168eb760 \
-    --hash=sha256:3abbd2e30b36733fee78f9c7f7308f2d0050e88f0087fd25c2645f63c773e1c7
+iniconfig==2.3.1 \
+    --hash=sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960 \
+    --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
 
 # packaging-26.0-py3-none-any.whl / packaging-26.0.tar.gz
 packaging==26.0 \
