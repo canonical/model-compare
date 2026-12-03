@@ -582,6 +582,11 @@ def test_fmt_prec_formats_default_precision():
     assert run_js("fmtPrec({default_precision: 'fp8', risk_flag: false})") == "fp8"
 
 
+def test_fmt_prec_formats_quoted_endpoint_precision():
+    assert run_js("fmtPrec({default_precision: 'fp4', baseline_precision: 'fp8'})") == "fp8"
+    assert run_js("fmtPrec({default_precision: 'fp4', baseline_precision: null})") == "n/a"
+
+
 def test_fmt_prec_appends_risk_flag():
     assert run_js("fmtPrec({default_precision: 'fp8', risk_flag: true})") == "fp8!"
 
@@ -3542,3 +3547,20 @@ def test_endpoint_rows_disambiguates_duplicate_live_tag_and_renders_nonpositive_
         " return rows.map(function (r) { return r.children[5].textContent; }); })()"
     )
     assert rendered == ["-", "1.00M", "-"]
+
+
+@pytest.mark.parametrize("precision,endpoint_precision", [("fp8", "fp8"), (None, "unknown")])
+def test_endpoint_rows_uses_quoted_precision_for_duplicate_live_tag(
+    precision, endpoint_precision
+):
+    entry = {
+        "default_precision": "fp8",
+        "baseline_precision": precision,
+        "steering": {"provider": {"order": ["p/b"]}},
+        "endpoints": [
+            {"tag": "p/b", "quantization": "fp16", "status": 0},
+            {"tag": "p/b", "quantization": endpoint_precision, "status": 0},
+        ],
+    }
+    out = run_js(f"endpointRows({json.dumps(entry)})")
+    assert [row["isBaseline"] for row in out] == [False, True]

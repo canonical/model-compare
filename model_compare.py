@@ -714,8 +714,8 @@ def parse_endpoints(payload) -> list[dict]:
     machinery parses the entries itself. Fields beyond the verified
     per-entry shape are dropped, and the parse keeps `status` as-is (the
     caller filters). It also keeps the endpoint's own capability metadata
-    (`supported_parameters`, `max_prompt_tokens`, `context_length`) so the
-    baseline gate can require the quoted endpoint to support tools, advertise
+    (`supported_parameters`, `supports_tool_choice`, `max_prompt_tokens`,
+    `context_length`) so the baseline gate can require the endpoint to support tools, advertise
     a text-generation parameter, and fit the requested context window, not just
     the model as a whole. Non-positive
     integer context claims are preserved so the capability gate fails closed
@@ -749,6 +749,13 @@ def parse_endpoints(payload) -> list[dict]:
             isinstance(param, str) and param for param in params
         ):
             params = None
+        modes = entry.get("supports_tool_choice")
+        if isinstance(modes, dict):
+            modes = {
+                key: value for key, value in modes.items() if isinstance(value, bool)
+            }
+        else:
+            modes = None
         endpoints.append(
             {
                 "provider_name": entry.get("provider_name"),
@@ -779,6 +786,7 @@ def parse_endpoints(payload) -> list[dict]:
                 "max_completion_tokens": max_completion,
                 "max_prompt_tokens": max_prompt,
                 "supported_parameters": params,
+                "supports_tool_choice": modes,
                 "status": entry.get("status"),
                 "service_tier": entry.get("service_tier"),
             }
@@ -788,9 +796,8 @@ def parse_endpoints(payload) -> list[dict]:
 
 def endpoint_cache_name(model_id: str) -> str:
     """The one cache key both the fetch and the stale-annotation read use."""
-    # v4 adds pricing.discount (and the non-negative price parse); an older
-    # payload would make DISC blank and --discount drop every cached model.
-    return f"endpoints-v4:{model_id.replace('/', '_')}"
+    # Older parses discarded supports_tool_choice, leaving only legacy metadata.
+    return f"endpoints-v5:{model_id.replace('/', '_')}"
 
 
 def fetch_model_endpoints(model_id: str, args) -> list[dict]:
@@ -1020,6 +1027,7 @@ def derive_default_precision(
             min_context=getattr(args, "min_context", 0),
             input_share=getattr(args, "input_share", 0.75),
             no_require_tools=getattr(args, "no_require_tools", True),
+            model_tool_calling=getattr(args, "model_tool_calling", True),
             flex=False,
         )
     universe = _baseline_universe(endpoints, precision_args, zero_price_is_variant)
@@ -1221,13 +1229,25 @@ def supports_text_generation(params) -> bool:
     )
 
 
+def _endpoint_tool_calling(endpoint) -> bool | None:
+    """Report tool-choice support, or None when endpoint metadata is missing."""
+    params = endpoint.get("supported_parameters")
+    has_params = isinstance(params, (list, tuple, set, frozenset))
+    if has_params and "tools" not in params:
+        return False
+    modes = endpoint.get("supports_tool_choice")
+    if isinstance(modes, dict):
+        return modes.get("none") is True and modes.get("auto") is True
+    return "tool_choice" in params if has_params else None
+
+
 def _endpoint_capabilities_ok(endpoint, args) -> bool:
     """Whether the endpoint advertises the tools/context the run requires.
 
     Shared by baseline_eligible and the default-precision universe so a
     short-context endpoint cannot pin a precision that disqualifies every
-    endpoint the run could actually use. Missing endpoint metadata falls
-    back to the model-level gate (the model already passed it). Any present
+    endpoint the run could actually use. If endpoint capability metadata is
+    missing, use the model's legacy capability. Any present
     non-positive context claim fails closed, and both max_prompt_tokens and
     context_length must satisfy min_context when present.
 
@@ -1236,14 +1256,19 @@ def _endpoint_capabilities_ok(endpoint, args) -> bool:
     constrained-decoding endpoint can never return content, so it is not
     quoted even under --no-require-tools.
     """
+    if not getattr(args, "no_require_tools", True):
+        tool_calling = _endpoint_tool_calling(endpoint)
+        if tool_calling is None:
+            tool_calling = getattr(args, "model_tool_calling", True)
+        if not tool_calling:
+            return False
     params = endpoint.get("supported_parameters")
-    if isinstance(params, (list, tuple, set, frozenset)):
-        if not getattr(args, "no_require_tools", True) and (
-            "tools" not in params or "tool_choice" not in params
-        ):
-            return False
-        if params and not supports_text_generation(params):
-            return False
+    if (
+        isinstance(params, (list, tuple, set, frozenset))
+        and params
+        and not supports_text_generation(params)
+    ):
+        return False
     min_context = getattr(args, "min_context", 0)
     for key in ("max_prompt_tokens", "context_length"):
         limit = endpoint.get(key)
@@ -1355,13 +1380,11 @@ def baseline_eligible(
     * its quantization is "unknown" or null AND the endpoint is first-party
       (the D3 carve-out: the maker or a partner host).
 
-    The capability checks use the endpoint's own metadata when the API
-    supplies it. A missing ``supported_parameters`` list falls back to the
-    model-level gate (the model already passed build_candidates' tool and
-    text-generation filters); a present list without "tools"/"tool_choice"
-    rejects the endpoint when tools are required, and a non-empty list
-    without any TEXT_GENERATION_PARAMETERS entry rejects it unconditionally
-    even under ``--no-require-tools``. The context check uses ``max_prompt_tokens`` when present,
+    When tools are required, an explicit ``supports_tool_choice`` map must
+    advertise both none and auto. Legacy tool-choice declarations are used
+    when that map is unavailable. A non-empty ``supported_parameters`` list
+    without a text-generation parameter rejects the endpoint even under
+    ``--no-require-tools``. The context check uses ``max_prompt_tokens`` when present,
     else ``context_length``; an endpoint that advertises less than
     ``--min-context`` cannot serve the requested prompt and is rejected.
     Unknown context metadata is allowed: the model-level filter already
@@ -2052,13 +2075,15 @@ def apply_endpoint_pricing(
     survivors = []
     for cand in candidates:
         cand_id = cand["id"]
+        endpoint_args = argparse.Namespace(**vars(args))
+        endpoint_args.model_tool_calling = cand.get("tool_calling", True)
         if cand_id in failed_ids:
             _endpoint_stage_drop(
                 extra_dropped,
                 filtered,
                 cand,
                 "endpoint_fetch_failed",
-                args,
+                endpoint_args,
                 zdr_policy=zdr_policy,
                 endpoint_policy=endpoint_policy,
             )
@@ -2067,7 +2092,7 @@ def apply_endpoint_pricing(
         author = cand_id.partition("/")[0]
         zero_price_is_variant = model_has_paid_endpoint(endpoints)
         default_precision = derive_default_precision(
-            endpoints, author, zero_price_is_variant, args=args
+            endpoints, author, zero_price_is_variant, args=endpoint_args
         )
         flags_allow_deranked = False
         eligible_flags = [
@@ -2075,7 +2100,7 @@ def apply_endpoint_pricing(
                 endpoint,
                 default_precision,
                 author,
-                args,
+                endpoint_args,
                 model_id=cand_id,
                 zdr_policy=zdr_policy,
                 endpoint_policy=endpoint_policy,
@@ -2103,7 +2128,7 @@ def apply_endpoint_pricing(
                     endpoint,
                     default_precision,
                     author,
-                    args,
+                    endpoint_args,
                     model_id=cand_id,
                     zdr_policy=zdr_policy,
                     endpoint_policy=endpoint_policy,
@@ -2133,7 +2158,7 @@ def apply_endpoint_pricing(
                 filtered,
                 cand,
                 "no_baseline_eligible_endpoint",
-                args,
+                endpoint_args,
                 zdr_policy=zdr_policy,
                 endpoint_policy=endpoint_policy,
             )
@@ -2152,7 +2177,7 @@ def apply_endpoint_pricing(
                 filtered,
                 cand,
                 "free",
-                args,
+                endpoint_args,
                 zdr_policy=zdr_policy,
                 endpoint_policy=endpoint_policy,
             )
@@ -2168,7 +2193,7 @@ def apply_endpoint_pricing(
                 filtered,
                 cand,
                 "no discount",
-                args,
+                endpoint_args,
                 zdr_policy=zdr_policy,
                 endpoint_policy=endpoint_policy,
             )
@@ -2240,12 +2265,21 @@ def apply_endpoint_pricing(
             baseline_context if baseline_context is not None else cand["context"]
         )
         cand["default_precision"] = default_precision
+        quantization = baseline.get("quantization")
+        cand["baseline_precision"] = (
+            quantization
+            if isinstance(quantization, str) and quantization in PRECISION_LADDER
+            else None
+        )
+        tool_calling = _endpoint_tool_calling(baseline)
+        if tool_calling is not None:
+            cand["tool_calling"] = tool_calling
         cand["annotations"] = build_annotations(
             endpoints,
             eligible_flags,
             baseline,
             cand["context"],
-            args,
+            endpoint_args,
             zero_price_is_variant=zero_price_is_variant,
             default_precision=default_precision,
             author=author,
@@ -6314,8 +6348,7 @@ def build_candidates(
         params = (
             raw_params if isinstance(raw_params, (list, tuple, set, frozenset)) else []
         )
-        tool_calling = "tools" in params and "tool_choice" in params
-        if require_tools and not tool_calling:
+        if require_tools and "tools" not in params:
             drop("tool calling", model_id, safe_name)
             continue
         # A constrained-decoding model can advertise the tool controls
@@ -6406,7 +6439,7 @@ def build_candidates(
                 "age_days": age_days,
                 "discount": discount,
                 "created": created,
-                "tool_calling": tool_calling,
+                "tool_calling": "tools" in params and "tool_choice" in params,
                 "zdr": None if args.no_zdr else model_id in (zdr_ids or set()),
                 "safety_retention": (
                     None
@@ -6706,12 +6739,10 @@ def fmt_depth(cand) -> str:
 def fmt_prec(cand) -> str:
     """PREC cell: the precision the ranked price is quoted at.
 
-    The maker's default precision when disclosed, the best available
-    otherwise, "n/a" when none could be derived; "!" flags default routing
+    Unknown quote precision is shown as "n/a". "!" flags default routing
     that favors cheaper sub-default endpoints (annotations.risk_flag).
-    Candidates that never went through the endpoint stage degrade to "n/a".
     """
-    cell = cand.get("default_precision") or "n/a"
+    cell = cand.get("baseline_precision", cand.get("default_precision")) or "n/a"
     if (cand.get("annotations") or {}).get("risk_flag"):
         cell += "!"
     return cell
@@ -7600,6 +7631,9 @@ def _json_row(cand):
         # went through either stage (historical test paths) degrade to
         # null, as does a model the dataset covers only in other turn
         # ranges.
+        "baseline_precision": cand.get(
+            "baseline_precision", cand.get("default_precision")
+        ),
         "default_precision": cand.get("default_precision"),
         "risk_flag": (cand.get("annotations") or {}).get("risk_flag"),
         "price_spread": (cand.get("annotations") or {}).get("price_spread"),
@@ -8017,6 +8051,9 @@ def build_catalog(
                 # pre-existing keys above stay direct-indexed.
                 "endpoints": _published_endpoints(cand.get("endpoints")),
                 "default_precision": cand.get("default_precision"),
+                "baseline_precision": cand.get(
+                    "baseline_precision", cand.get("default_precision")
+                ),
                 "advertised_pricing": cand.get("advertised_pricing"),
                 "annotations": cand.get("annotations"),
                 # The OpenRouter provider routing object (design section

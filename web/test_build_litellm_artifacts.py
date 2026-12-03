@@ -526,6 +526,32 @@ def test_steering_strict_quantization_comes_from_baseline_endpoint():
     assert strict["quantizations"] == ["bf16"]
 
 
+@pytest.mark.parametrize("precision", ["fp8", None])
+def test_steering_strict_uses_published_quote_precision_for_duplicate_tag(precision):
+    catalog = _basic_catalog()
+    model = catalog["models"][0]
+    endpoint = model["endpoints"][0]
+    model["baseline_precision"] = precision
+    model["endpoints"] = [
+        {
+            **endpoint,
+            "quantization": "fp16",
+            "supports_tool_choice": {"none": False, "auto": True},
+        },
+        {
+            **endpoint,
+            "quantization": precision,
+            "supports_tool_choice": {"none": True, "auto": True},
+        },
+    ]
+    card, warnings = bla.build_rate_card(catalog)
+    steering = bla.build_steering(
+        catalog, bla.serialize_readable(card), "deadbee", warnings
+    )
+    strict = steering["openrouter/" + model["id"]]["provider_strict"]
+    assert strict.get("quantizations") == ([precision] if precision else None)
+
+
 def test_steering_strict_omits_unknown_baseline_quantization():
     catalog = _basic_catalog()
     entry = catalog["models"][0]

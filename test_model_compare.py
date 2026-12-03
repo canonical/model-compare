@@ -1783,7 +1783,7 @@ def test_fetch_model_endpoints_uses_v4_cache(monkeypatch):
     monkeypatch.setattr(mc, "save_cache", lambda *a, **k: None)
     monkeypatch.setattr(mc, "fetch_json", lambda *a, **k: {"data": {"endpoints": []}})
     mc.fetch_model_endpoints("z-ai/glm-5.3", make_args(no_cache=False, cache_ttl=60))
-    assert seen == ["endpoints-v4:z-ai_glm-5.3"]
+    assert seen == ["endpoints-v5:z-ai_glm-5.3"]
 
 
 def test_variant_detection_marker_and_zero_price():
@@ -1918,7 +1918,7 @@ def test_fetch_model_endpoints_round_trip(monkeypatch):
     assert calls == [mc.OPENROUTER_ENDPOINTS_URL.format(id="z-ai/glm")]
     assert eps == mc.parse_endpoints(payload)
     # Saved under the flattened v3 cache name ("/" -> "_", hyphen kept).
-    assert Path(mc.cache_path("endpoints-v4:z-ai_glm")).exists()
+    assert Path(mc.cache_path("endpoints-v5:z-ai_glm")).exists()
     # Second call: served from cache, no refetch.
     assert mc.fetch_model_endpoints("z-ai/glm", args) == eps
     assert len(calls) == 1
@@ -3594,6 +3594,61 @@ def test_no_zdr_catalog_with_facts_passes_the_site_validator(monkeypatch, capsys
     bsd.validate_catalog(doc)
 
 
+def test_catalog_quotes_cheapest_endpoint_with_none_and_auto(monkeypatch, capsys):
+    model_id = "acme/model-a"
+    params = ["tools", "temperature"]
+    models = [make_model(supported_parameters=params)]
+    modes = {"none": True, "auto": True, "required": False, "function": False}
+    endpoints = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp16",
+                        quantization="fp16",
+                        supported_parameters=[*params, "tool_choice"],
+                        supports_tool_choice={**modes, "none": False},
+                        pricing={"prompt": "0.0000001", "completion": "0.0000002"},
+                    ),
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp4",
+                        quantization="fp4",
+                        supported_parameters=params,
+                        supports_tool_choice=modes,
+                        pricing={"prompt": "0.0000003", "completion": "0.0000006"},
+                    ),
+                    _endpoint(
+                        provider_name="Partner",
+                        tag="partner/fp8",
+                        quantization="fp8",
+                        supported_parameters=params,
+                        supports_tool_choice=modes,
+                        pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+                    ),
+                ]
+            }
+        }
+    )
+    _stub_endpoint_pipeline(monkeypatch, models, {model_id: endpoints})
+
+    assert mc.run(make_args(catalog=True, no_require_tools=False), models, False) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert [entry["id"] for entry in doc["models"]] == [model_id]
+    (entry,) = doc["models"]
+    assert entry["pricing"]["input_per_1m"] == pytest.approx(0.2)
+    assert entry["pricing"]["output_per_1m"] == pytest.approx(0.4)
+    assert entry["default_precision"] == "fp4"
+    assert entry["baseline_precision"] == "fp8"
+    assert mc.fmt_prec(entry).rstrip("!") == "fp8"
+    assert entry["tool_calling"] is True
+    assert entry["steering"]["provider"]["order"][0] == "partner/fp8"
+    assert "acme/fp16" in entry["steering"]["provider"]["ignore"]
+    assert entry["endpoints"][2]["supports_tool_choice"] == modes
+    bsd.validate_catalog(doc)
+
+
 def test_pool_accounting_balances_with_endpoint_drops(monkeypatch, capsys):
     # run() now fetches session cost once per invocation (Task 8); pin the
     # keyless path so the suite never touches the network for it.
@@ -3938,6 +3993,56 @@ def test_apply_endpoint_pricing_skips_endpoint_without_tools(monkeypatch):
     assert cand["steering"]["provider"]["order"] == ["acme/fp8"]
 
 
+@pytest.mark.parametrize(
+    "endpoint_metadata,model_params",
+    [
+        (
+            {
+                "supported_parameters": ["tools", "tool_choice", "temperature"],
+                "supports_tool_choice": dict.fromkeys(
+                    ("none", "auto", "required", "function"), False
+                ),
+            },
+            ["tools", "tool_choice", "temperature"],
+        ),
+        ({}, ["tools", "temperature"]),
+    ],
+    ids=["all-modes-disabled", "no-endpoint-or-legacy-choice"],
+)
+def test_apply_endpoint_pricing_drops_model_without_required_tool_choice_modes(
+    monkeypatch, endpoint_metadata, model_params
+):
+    args = make_args(no_require_tools=False)
+    model_id = "acme/model-a"
+    endpoints = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp8",
+                        **endpoint_metadata,
+                    )
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda _mid, _args: endpoints)
+    candidates, dropped = mc.build_candidates(
+        [make_model(supported_parameters=model_params)],
+        args,
+        {},
+        {model_id},
+        zdr_strict_ids={model_id},
+    )
+    assert dropped == {}
+
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+
+    assert survivors == []
+    assert extra == {"no_baseline_eligible_endpoint": 1}
+
+
 def test_apply_endpoint_pricing_drops_tool_call_only_endpoint(monkeypatch):
     # The model-level aggregate advertises a generation parameter, but its
     # only endpoint is a constrained-decoding one that never returns content.
@@ -4248,6 +4353,7 @@ def test_json_rows_carry_new_additive_keys(monkeypatch, capsys):
         "steering",
     ]
     assert row["default_precision"] == "fp8"
+    assert row["baseline_precision"] == "fp8"
     assert row["risk_flag"] is True
     assert row["price_spread"] == pytest.approx(0.5)
     assert row["session_cost_usd"] is None  # Task 7 fills it
@@ -5676,7 +5782,7 @@ def test_build_candidates_drops_non_text_output():
 
 
 def test_build_candidates_requires_tools_when_asked():
-    models = [make_model(supported_parameters=["tools"])]  # missing tool_choice
+    models = [make_model(supported_parameters=["tool_choice", "temperature"])]
     candidates, dropped = mc.build_candidates(
         models,
         make_args(no_require_tools=False),
@@ -12282,6 +12388,7 @@ def test_catalog_entry_shape():
             "steering",
             "max_output_tokens",
             "input_modalities",
+            "baseline_precision",
             # additive: model-level retention tier and quote fact
             "safety_retention",
             "zdr_status",
