@@ -37,6 +37,7 @@ def _entry(
     entry["input_modalities"] = list(modalities)
     entry["context"] = 1_048_576
     entry["tool_calling"] = True
+    entry["baseline_precision"] = precision
     entry["default_precision"] = precision
     base_in, base_out, cache_read, cache_write = base
     entry["pricing"] = {
@@ -517,6 +518,7 @@ def test_steering_strict_quantization_comes_from_baseline_endpoint():
     catalog = _basic_catalog()
     entry = catalog["models"][0]
     entry["default_precision"] = "fp8"
+    entry["baseline_precision"] = "bf16"
     entry["steering"]["provider"]["order"] = ["morph/bf16", "deepinfra/fp8"]
     entry["endpoints"][0]["tag"] = "morph/bf16"
     entry["endpoints"][0]["quantization"] = "bf16"
@@ -526,10 +528,47 @@ def test_steering_strict_quantization_comes_from_baseline_endpoint():
     assert strict["quantizations"] == ["bf16"]
 
 
+@pytest.mark.parametrize("precision", ["fp8", None])
+def test_steering_strict_uses_published_quote_precision_for_duplicate_tag(precision):
+    catalog = _basic_catalog()
+    entry = catalog["models"][0]
+    entry["baseline_precision"] = precision
+    entry["endpoints"] = [
+        {
+            **entry["endpoints"][0],
+            "quantization": "fp16",
+            "tag": "morph/fp8",
+            "supports_tool_choice": {
+                "none": False,
+                "auto": True,
+                "required": False,
+                "function": False,
+            },
+        },
+        {
+            **entry["endpoints"][0],
+            "quantization": precision,
+            "tag": "morph/fp8",
+            "supports_tool_choice": {
+                "none": True,
+                "auto": True,
+                "required": False,
+                "function": False,
+            },
+        },
+    ]
+    entry["steering"]["provider"]["order"] = ["morph/fp8"]
+    raw, warnings = _rate_card_bytes()
+    steering = bla.build_steering(catalog, raw, "deadbee", warnings)
+    strict = steering["openrouter/z-ai/glm-5.3"]["provider_strict"]
+    assert strict.get("quantizations") == ([precision] if precision else None)
+
+
 def test_steering_strict_omits_unknown_baseline_quantization():
     catalog = _basic_catalog()
     entry = catalog["models"][0]
     entry["default_precision"] = "fp8"
+    entry["baseline_precision"] = None
     entry["steering"]["provider"]["order"] = ["morph", "deepinfra/fp8"]
     entry["endpoints"][0]["tag"] = "morph"
     entry["endpoints"][0]["quantization"] = None

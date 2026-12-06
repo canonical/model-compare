@@ -142,7 +142,7 @@
           </th>
           <th
             class="hide-simple"
-            title="Model-level baseline precision derived from the model's live non-variant endpoints (the maker's default when disclosed; best available otherwise), not necessarily the endpoint that sets the quote: how many bits store the model's parameters. Lower precision is faster and cheaper but can slightly reduce answer quality. Best-to-cheapest levels: FP32, BF16/FP16, FP8, FP6, INT8, FP4, INT4. ! = default OpenRouter routing favors cheaper sub-default-quantization endpoints."
+            title="Precision of the endpoint that sets the quote (the quoted endpoint's number format; n/a when unknown): how many bits store the model's parameters. It may differ between the ZDR and All-providers views. Lower precision is faster and cheaper but can slightly reduce answer quality. Best-to-cheapest levels: FP32, BF16/FP16, FP8, FP6, INT8, FP4, INT4. ! = default OpenRouter routing favors cheaper sub-default-quantization endpoints."
           >
             PREC
           </th>

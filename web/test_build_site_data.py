@@ -24,6 +24,7 @@ def make_row(**overrides):
         "age_days": 10.0,
         # data.json v2 row keys (Task 9): print_json always emits them, and
         # the nulls are the pre-endpoint degradation the producer prints.
+        "baseline_precision": None,
         "default_precision": None,
         "risk_flag": None,
         "price_spread": None,
@@ -90,9 +91,7 @@ def test_build_data_unscored_block_is_independent_of_mixed_catalog_rankings():
     ranked = make_row()
     unscored = make_row(model="acme/unscored", quality_index=None)
     catalog = _ranked_catalog()
-    priorities = {
-        p: _rows(*catalog["rankings"][p]) for p in bsd.PRIORITIES
-    }
+    priorities = {p: _rows(*catalog["rankings"][p]) for p in bsd.PRIORITIES}
     data = bsd.build_data(
         "acme/c",
         priorities,
@@ -105,6 +104,29 @@ def test_build_data_unscored_block_is_independent_of_mixed_catalog_rankings():
     )
     assert data["priorities_unscored"]["balanced"][0]["model"] == "acme/unscored"
     assert data["priorities"]["balanced"][0]["model"] == "acme/c"
+
+
+def test_baseline_precision_row_validation():
+    bsd._validate_rows(
+        "balanced",
+        [make_row(baseline_precision="fp8")],
+        allow_empty=False,
+    )
+    with pytest.raises(ValueError, match="baseline_precision"):
+        bsd._validate_rows(
+            "balanced",
+            [make_row(baseline_precision="bogus")],
+            allow_empty=False,
+        )
+
+
+def test_catalog_baseline_precision_validation():
+    catalog = make_catalog()
+    catalog["models"][0]["baseline_precision"] = "fp8"
+    bsd.validate_catalog(catalog)
+    catalog["models"][0]["baseline_precision"] = "bogus"
+    with pytest.raises(ValueError, match="baseline_precision"):
+        bsd.validate_catalog(catalog)
 
 
 def test_build_data_rejects_malformed_unscored_block():
@@ -434,6 +456,7 @@ def make_catalog_entry(**overrides):
         # Catalog v3 additive blocks (Task 9): null when the candidate
         # skipped the endpoint stage -- the producer's degradation shape.
         "endpoints": None,
+        "baseline_precision": None,
         "default_precision": None,
         "advertised_pricing": None,
         "annotations": None,
@@ -2151,6 +2174,7 @@ def _v3_entry_blocks():
                 "service_tier": None,
             }
         ],
+        "baseline_precision": "fp8",
         "default_precision": "fp8",
         "zdr_status": "strict",
         "advertised_pricing": {

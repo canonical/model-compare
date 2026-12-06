@@ -582,6 +582,16 @@ def test_fmt_prec_formats_default_precision():
     assert run_js("fmtPrec({default_precision: 'fp8', risk_flag: false})") == "fp8"
 
 
+def test_fmt_prec_formats_quoted_endpoint_precision():
+    assert (
+        run_js("fmtPrec({default_precision: 'fp4', baseline_precision: 'fp8'})")
+        == "fp8"
+    )
+    assert (
+        run_js("fmtPrec({default_precision: 'fp4', baseline_precision: null})") == "n/a"
+    )
+
+
 def test_fmt_prec_appends_risk_flag():
     assert run_js("fmtPrec({default_precision: 'fp8', risk_flag: true})") == "fp8!"
 
@@ -3264,7 +3274,7 @@ def test_index_has_the_mode_switch_and_zdr_notes():
         'id="mode-label-zdr"',
         'id="mode-label-all"',
         "mode-zdr-note",
-        "Model-level baseline precision",
+        "Precision of the endpoint that sets the quote",
     ):
         assert needle in html, needle
     # The retention slider sits immediately after the priority buttons.
@@ -3680,3 +3690,34 @@ def test_endpoint_rows_disambiguates_duplicate_live_tag_and_renders_nonpositive_
         " return rows.map(function (r) { return r.children[5].textContent; }); })()"
     )
     assert rendered == ["-", "1.00M", "-"]
+
+
+def test_endpoint_rows_uses_quoted_precision_for_duplicate_live_tag():
+    entry = """
+    {
+      default_precision: 'int4',
+      baseline_precision: 'fp8',
+      pricing: {
+        input_per_1m: 2.0,
+        output_per_1m: 10.0,
+        base: { input_per_1m: 2.0, output_per_1m: 10.0 }
+      },
+      steering: { model: 'm', provider: { order: ['p/b'], ignore: [] } },
+      endpoints: [
+        { provider_name: 'b', tag: 'p/b', quantization: 'int4',
+          pricing: { prompt: 2e-6, completion: 10e-6 }, status: 0,
+          context_length: 1000000, service_tier: 'standard' },
+        { provider_name: 'b', tag: 'p/b', quantization: 'fp8',
+          pricing: { prompt: 2e-6, completion: 10e-6 }, status: 0,
+          context_length: 1000000, service_tier: 'standard' }
+      ]
+    }
+    """
+    out = run_js(f"endpointRows({entry})")
+    assert [r["isBaseline"] for r in out] == [False, True]
+
+    unknown_entry = entry.replace(
+        "baseline_precision: 'fp8'", "baseline_precision: null"
+    ).replace("quantization: 'fp8'", "quantization: 'unknown'")
+    out = run_js(f"endpointRows({unknown_entry})")
+    assert [r["isBaseline"] for r in out] == [False, True]

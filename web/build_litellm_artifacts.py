@@ -967,13 +967,12 @@ def build_steering(
                 "completion": base["output_per_1m"],
             },
         }
-        baseline_endpoint = _select_baseline_endpoint(model, order[0])
-        quantization = (
-            baseline_endpoint.get("quantization")
-            if isinstance(baseline_endpoint, dict)
-            else None
-        )
-        if quantization in PRECISION_LADDER:
+        quantization = model.get("baseline_precision")
+        if "baseline_precision" not in model:
+            baseline_endpoint = _select_baseline_endpoint(model, order[0])
+            if baseline_endpoint is not None:
+                quantization = baseline_endpoint.get("quantization")
+        if isinstance(quantization, str) and quantization in PRECISION_LADDER:
             strict["quantizations"] = [quantization]
         reasoning_block = _reasoning(model)
         preferred = (

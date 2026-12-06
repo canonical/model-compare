@@ -138,7 +138,7 @@ QUALITY_CATALOG_CACHE = "published-catalog-v2"
 # A published catalog generated more than this many days ago is stale:
 # warn but use -- the records' as_of makes the staleness visible downstream.
 QUALITY_CATALOG_MAX_AGE_DAYS = 14
-VERSION = "0.7.15"
+VERSION = "0.7.16"
 USER_AGENT = f"model-compare/{VERSION} (https://github.com/canonical/model-compare)"
 
 # opencode expects provider-qualified model ids: openrouter/<provider/model>.
@@ -2310,6 +2310,12 @@ def apply_endpoint_pricing(
             baseline_context if baseline_context is not None else cand["context"]
         )
         cand["default_precision"] = default_precision
+        quantization = baseline.get("quantization")
+        cand["baseline_precision"] = (
+            quantization
+            if isinstance(quantization, str) and quantization in PRECISION_LADDER
+            else None
+        )
         cand["annotations"] = build_annotations(
             endpoints,
             eligible_flags,
@@ -6791,12 +6797,12 @@ def fmt_depth(cand) -> str:
 def fmt_prec(cand) -> str:
     """PREC cell: the precision the ranked price is quoted at.
 
-    The maker's default precision when disclosed, the best available
-    otherwise, "n/a" when none could be derived; "!" flags default routing
-    that favors cheaper sub-default endpoints (annotations.risk_flag).
-    Candidates that never went through the endpoint stage degrade to "n/a".
+    The quoted endpoint's precision, falling back to the model-level default
+    for candidates that never went through the endpoint stage; "n/a" when
+    neither is known. "!" flags default routing that favors cheaper
+    sub-default endpoints (annotations.risk_flag).
     """
-    cell = cand.get("default_precision") or "n/a"
+    cell = cand.get("baseline_precision", cand.get("default_precision")) or "n/a"
     if (cand.get("annotations") or {}).get("risk_flag"):
         cell += "!"
     return cell
@@ -7685,6 +7691,9 @@ def _json_row(cand):
         # went through either stage (historical test paths) degrade to
         # null, as does a model the dataset covers only in other turn
         # ranges.
+        "baseline_precision": cand.get(
+            "baseline_precision", cand.get("default_precision")
+        ),
         "default_precision": cand.get("default_precision"),
         "risk_flag": (cand.get("annotations") or {}).get("risk_flag"),
         "price_spread": (cand.get("annotations") or {}).get("price_spread"),
@@ -8101,6 +8110,9 @@ def build_catalog(
                 # .get() with null defaults for these NEW keys only; the
                 # pre-existing keys above stay direct-indexed.
                 "endpoints": _published_endpoints(cand.get("endpoints")),
+                "baseline_precision": cand.get(
+                    "baseline_precision", cand.get("default_precision")
+                ),
                 "default_precision": cand.get("default_precision"),
                 "advertised_pricing": cand.get("advertised_pricing"),
                 "annotations": cand.get("annotations"),
