@@ -5,6 +5,42 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.15] - 2026-12-06
+
+### Added
+
+- Tool version is `model-compare 0.7.15`.
+- A Ranked/Unscored switch on the site, backed by additive
+  `priorities_unscored` and `priorities_nonzdr_unscored` blocks in
+  `data.json` and separate `catalog-unscored.json` /
+  `catalog-unscored-nonzdr.json` detail artifacts.
+- `--allow-unscored`, `--include-free`, and `--include-non-chat` filters.
+
+### Changed
+
+- AA-scored models are the default; `--allow-unscored` restores the
+  unscored pool. `--require-quality` remains as a hidden compatibility
+  no-op.
+- `:free` variants are excluded by default; `--include-free` keeps them,
+  and `--exclude-free` drops every zero-priced candidate.
+- The quoted endpoint must advertise both `none` and `auto` tool-choice
+  modes. The quote is the cheapest endpoint that passes, so price and PREC
+  match that endpoint. The endpoint cache moves to v5 and the catalog
+  publishes `supports_tool_choice`.
+- Known safety/classifier, reranker, embedding, and speech models are
+  excluded by default, independently of AA coverage.
+- `openrouter/*` routers, composites, and utilities are not candidates.
+- Ranked catalogs, `best.txt`, history, highlights, and LiteLLM artifacts
+  stay scored-only; unscored detail is published separately.
+
+### Fixed
+
+- The endpoint drop-rate gates count post-stage `no quality` drops, so the
+  default quality filter cannot inflate the rate.
+- The site leaves the 7-DAY column blank in Unscored view, shows an empty
+  state for an empty unscored priority, and surfaces unscored detail fetch
+  failures.
+
 ## [0.7.14] - 2026-12-02
 
 ### Added
