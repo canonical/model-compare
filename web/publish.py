@@ -48,6 +48,12 @@ PRIORITIES = ("balanced", "price", "quality")
 # allows Safety Retention for Google's models only, so the published tables
 # use the same rule; see model_compare.py --safety-retention.
 MODEL_COMPARE_FILTER_ARGS = ["--safety-retention", "google"]
+# Detail catalogs for the site's Unscored view stay separate from the ranked
+# catalog contract; they include scored and unscored models only so the site
+# can show endpoint details for an unscored row.
+MODEL_COMPARE_DETAIL_ARGS = [*MODEL_COMPARE_FILTER_ARGS, "--allow-unscored"]
+# Unscored rows are ranked in their own pool, never mixed with scored rows.
+MODEL_COMPARE_UNSCORED_ARGS = [*MODEL_COMPARE_FILTER_ARGS, "--only-unscored"]
 # The project's own domain, not canonical.github.io: that host 301-redirects
 # to plaintext http://model-compare.dev, and the previous-artifact fetch must
 # never follow an HTTPS downgrade. See _HTTPSOnlyRedirectHandler.
@@ -446,10 +452,11 @@ def check_aa_source(catalog_path: Path) -> None:
 def check_endpoint_drops(catalog_path: Path) -> None:
     """Fail unless the endpoint stage kept most of the pool it entered.
 
-    `pool.candidates` counts the models that survived the endpoint stage, so
-    the models that entered it are `candidates` plus the stage's own drop
-    reasons: a model dropped before the endpoint stage never reached it, and
-    one that dropped during it is one of these two reasons. A few endpoint
+    `pool.candidates` counts the models that survived the endpoint stage and
+    the default quality filter, so the models that entered it are `candidates`
+    plus the stage's own drop reasons and the post-stage `no quality` drops: a
+    model dropped before the endpoint stage never reached it, and one that
+    dropped during it is one of these two reasons. A few endpoint
     failures are normal churn (provider outages, per-key gating), but a mass
     exodus means the ranking no longer reflects the same candidate pool as
     previous runs -- fail the publish rather than ship it silently.
@@ -481,8 +488,9 @@ def check_endpoint_drops(catalog_path: Path) -> None:
         for reason in ENDPOINT_DROP_REASONS
     }
     candidates = _count(pool.get("candidates"), "pool.candidates")
+    no_quality = _count(dropped.get("no quality"), "pool.dropped.no quality")
     dropped_total = sum(counts.values())
-    entered = candidates + dropped_total
+    entered = candidates + dropped_total + no_quality
     if entered == 0:
         return
     detail = ", ".join(f"{counts[reason]} {reason}" for reason in ENDPOINT_DROP_REASONS)
@@ -510,7 +518,8 @@ def check_nonzdr_catalog(catalog_path: Path) -> None:
     The non-ZDR pool legitimately drops many models at the endpoint stage
     (third-party endpoints with no usable price or format), so the 5% ZDR
     churn gate would be wrong here. A wipe (>50%) still means the artifact
-    is unusable.
+    is unusable. The denominator includes the post-stage `no quality` drops
+    so the default quality filter cannot inflate the rate.
     """
     catalog = _load_artifact(catalog_path, ("pool", "models", "parameters", "sources"))
     parameters = catalog["parameters"]
@@ -569,8 +578,9 @@ def check_nonzdr_catalog(catalog_path: Path) -> None:
     counts = {
         reason: _count(dropped.get(reason), reason) for reason in ENDPOINT_DROP_REASONS
     }
+    no_quality = _count(dropped.get("no quality"), "pool.dropped.no quality")
     dropped_total = sum(counts.values())
-    entered = candidates + dropped_total
+    entered = candidates + dropped_total + no_quality
     if entered and dropped_total / entered > MAX_NONZDR_ENDPOINT_DROP_RATE:
         raise RuntimeError(
             f"publish: {catalog_path.name} endpoint stage dropped "
@@ -787,6 +797,8 @@ def build_site(output_dir: Path) -> None:
         "data.json",
         "catalog.json",
         "catalog-nonzdr.json",
+        "catalog-unscored.json",
+        "catalog-unscored-nonzdr.json",
         "history.json",  # self-feeds the next run via PREV_HISTORY_URL
         "highlights.json",  # ditto via PREV_HIGHLIGHTS_URL
         *LITELLM_REQUIRED,
@@ -796,7 +808,7 @@ def build_site(output_dir: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="mc-build-") as tmp:
         scratch = Path(tmp)
         # Isolate the response cache per build so local ~/.cache entries cannot
-        # poison a publish or expire midway across the 9 model_compare.py runs.
+        # poison a publish or expire midway across the 17 model_compare.py runs.
         cache_dir = scratch / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         build_env = {**os.environ, "XDG_CACHE_HOME": str(cache_dir)}
@@ -816,6 +828,15 @@ def build_site(output_dir: Path) -> None:
         check_endpoint_drops(scratch / "catalog.json")
         run_script(
             model_compare,
+            ["--catalog", *MODEL_COMPARE_DETAIL_ARGS],
+            out=scratch / "catalog-unscored.json",
+            env=build_env,
+        )
+        run_validate_catalog(
+            WEB_DIR / "build_site_data.py", scratch / "catalog-unscored.json"
+        )
+        run_script(
+            model_compare,
             ["--best", *MODEL_COMPARE_FILTER_ARGS],
             out=scratch / "best.txt",
             env=build_env,
@@ -832,6 +853,19 @@ def build_site(output_dir: Path) -> None:
                     *MODEL_COMPARE_FILTER_ARGS,
                 ],
                 out=scratch / f"{priority}.json",
+                env=build_env,
+            )
+            run_script(
+                model_compare,
+                [
+                    "--priority",
+                    priority,
+                    "--json",
+                    "--top",
+                    "20",
+                    *MODEL_COMPARE_UNSCORED_ARGS,
+                ],
+                out=scratch / f"unscored-{priority}.json",
                 env=build_env,
             )
 
@@ -911,8 +945,13 @@ def build_site(output_dir: Path) -> None:
                 shutil.copyfile(source, scratch / name)
 
         priority_args: list[str] = []
+        unscored_args: list[str] = []
         for p in PRIORITIES:
             priority_args += ["--priority", f"{p}={scratch / f'{p}.json'}"]
+            unscored_args += [
+                "--unscored-priority",
+                f"{p}={scratch / f'unscored-{p}.json'}",
+            ]
 
         # All-providers catalog first, then its rows: both share the endpoint
         # cache, and the catalog is the row-ordering authority the site
@@ -925,9 +964,25 @@ def build_site(output_dir: Path) -> None:
             nonzdr_catalog,
             env=build_env,
         )
+        run_script(
+            model_compare,
+            [
+                "--catalog",
+                "--no-zdr",
+                "--zdr-facts",
+                *MODEL_COMPARE_DETAIL_ARGS,
+            ],
+            out=scratch / "catalog-unscored-nonzdr.json",
+            env=build_env,
+        )
         run_validate_catalog(WEB_DIR / "build_site_data.py", nonzdr_catalog)
+        run_validate_catalog(
+            WEB_DIR / "build_site_data.py",
+            scratch / "catalog-unscored-nonzdr.json",
+        )
         check_nonzdr_catalog(nonzdr_catalog)
         nonzdr_args: list[str] = []
+        nonzdr_unscored_args: list[str] = []
         for p in PRIORITIES:
             rows_path = scratch / f"{p}-nonzdr.json"
             run_pool_json(
@@ -946,6 +1001,26 @@ def build_site(output_dir: Path) -> None:
                 env=build_env,
             )
             nonzdr_args += ["--nonzdr-priority", f"{p}={rows_path}"]
+            unscored_path = scratch / f"unscored-{p}-nonzdr.json"
+            run_pool_json(
+                model_compare,
+                [
+                    "--priority",
+                    p,
+                    "--json",
+                    "--top",
+                    "20",
+                    "--no-zdr",
+                    "--zdr-facts",
+                    *MODEL_COMPARE_UNSCORED_ARGS,
+                ],
+                unscored_path,
+                env=build_env,
+            )
+            nonzdr_unscored_args += [
+                "--nonzdr-unscored-priority",
+                f"{p}={unscored_path}",
+            ]
 
         run_script(
             WEB_DIR / "build_site_data.py",
@@ -966,6 +1041,8 @@ def build_site(output_dir: Path) -> None:
                 revision,
                 *priority_args,
                 *nonzdr_args,
+                *unscored_args,
+                *nonzdr_unscored_args,
             ],
         )
 

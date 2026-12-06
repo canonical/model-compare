@@ -69,6 +69,53 @@ def test_build_data_happy_path():
     assert "generated_at" in data
 
 
+def test_build_data_unscored_block_filters_ranked_rows():
+    ranked = make_row()
+    unscored = make_row(model="acme/unscored", quality_index=None)
+    rows = {"balanced": [ranked, unscored], "price": [ranked], "quality": [ranked]}
+    data = bsd.build_data(
+        "acme/model-a",
+        make_priorities(),
+        unscored_priorities=rows,
+    )
+    assert data["priorities"]["balanced"][0]["model"] == "acme/model-a"
+    assert [row["model"] for row in data["priorities_unscored"]["balanced"]] == [
+        "acme/unscored"
+    ]
+    assert "reasoning" not in data["priorities_unscored"]["balanced"][0]
+    assert data["priorities_unscored"]["price"] == []
+
+
+def test_build_data_unscored_block_is_independent_of_mixed_catalog_rankings():
+    ranked = make_row()
+    unscored = make_row(model="acme/unscored", quality_index=None)
+    catalog = _ranked_catalog()
+    priorities = {
+        p: _rows(*catalog["rankings"][p]) for p in bsd.PRIORITIES
+    }
+    data = bsd.build_data(
+        "acme/c",
+        priorities,
+        catalog=catalog,
+        unscored_priorities={
+            "balanced": [unscored],
+            "price": [unscored],
+            "quality": [unscored],
+        },
+    )
+    assert data["priorities_unscored"]["balanced"][0]["model"] == "acme/unscored"
+    assert data["priorities"]["balanced"][0]["model"] == "acme/c"
+
+
+def test_build_data_rejects_malformed_unscored_block():
+    with pytest.raises(ValueError):
+        bsd.build_data(
+            "acme/model-a",
+            make_priorities(),
+            unscored_priorities={"balanced": 3, "price": [], "quality": []},
+        )
+
+
 def test_build_data_carries_discount_pct_through():
     priorities = make_priorities()
     priorities["price"] = [make_row(discount=0.5, discount_pct="50%")]

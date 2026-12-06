@@ -12,8 +12,12 @@
       var historyData = null;
       var catalogData = null;
       var nonZdrCatalogData = null;
+      var unscoredCatalogData = null;
+      var unscoredNonZdrCatalogData = null;
       var nonZdrState = "idle";
       var nonZdrPromise = null;
+      var unscoredState = { zdr: "idle", all: "idle" };
+      var unscoredPromise = { zdr: null, all: null };
       var endpointExpanded = {};
       var pendingRowFocus = null;
       // Artifact failures compose into one status line (renderStatus) so
@@ -36,6 +40,10 @@
       // Retention view: "zdr" (default) or "all". The All-providers rows ship
       // in data.json; its catalog detail is fetched lazily on first use.
       var mode = "zdr";
+      // Quality view: "ranked" (default) or "unscored". Ranked rows carry a
+      // numeric AA quality; unscored rows carry null and are hidden from the
+      // default ordering so they cannot skew it.
+      var qualityView = "ranked";
       var pendingMode = null;
       var consentFocus = null;
 
@@ -416,11 +424,26 @@
         return null;
       }
 
+      function hasUnscoredBlock() {
+        return Boolean(
+          data &&
+            (mode === "zdr"
+              ? data.priorities_unscored
+              : data.priorities_nonzdr_unscored),
+        );
+      }
+
       function findCatalogEntry(modelId) {
+        if (qualityView === "unscored" && hasUnscoredBlock()) {
+          return findEntryIn(unscoredCatalogData, modelId);
+        }
         return findEntryIn(catalogData, modelId);
       }
 
       function findNonZdrEntry(modelId) {
+        if (qualityView === "unscored" && hasUnscoredBlock()) {
+          return findEntryIn(unscoredNonZdrCatalogData, modelId);
+        }
         return findEntryIn(nonZdrCatalogData, modelId);
       }
 
@@ -431,9 +454,26 @@
       }
 
       function rowsFor(priority) {
-        var block =
-          data && (mode === "zdr" ? data.priorities : data.priorities_nonzdr);
-        return (block && block[priority]) || [];
+        var unscored = qualityView === "unscored";
+        var block = data
+          ? unscored
+            ? mode === "zdr"
+              ? data.priorities_unscored
+              : data.priorities_nonzdr_unscored
+            : mode === "zdr"
+              ? data.priorities
+              : data.priorities_nonzdr
+          : null;
+        // Legacy data.json has no unscored block; fall back to filtering the
+        // ranked rows so old artifacts still support the switch.
+        if (unscored && !block) {
+          block =
+            data && (mode === "zdr" ? data.priorities : data.priorities_nonzdr);
+        }
+        var rows = (block && block[priority]) || [];
+        return rows.filter(function (row) {
+          return unscored ? !rowIsRanked(row) : rowIsRanked(row);
+        });
       }
 
       function nonzdrAvailable() {
@@ -470,6 +510,35 @@
         return nonZdrPromise;
       }
 
+      function loadUnscoredCatalog() {
+        var key = mode === "zdr" ? "zdr" : "all";
+        if (unscoredPromise[key]) return unscoredPromise[key];
+        var url =
+          key === "zdr"
+            ? "catalog-unscored.json"
+            : "catalog-unscored-nonzdr.json";
+        unscoredState[key] = "loading";
+        unscoredPromise[key] = fetch(url, { cache: "no-cache" })
+          .then(function (resp) {
+            if (!resp.ok) throw new Error("http " + resp.status);
+            return resp.json();
+          })
+          .then(function (doc) {
+            if (key === "zdr") unscoredCatalogData = doc;
+            else unscoredNonZdrCatalogData = doc;
+            unscoredState[key] = "ready";
+            renderStatus();
+            if (data && qualityView === "unscored") render();
+          })
+          .catch(function () {
+            unscoredState[key] = "failed";
+            unscoredPromise[key] = null;
+            renderStatus();
+            if (data && qualityView === "unscored") render();
+          });
+        return unscoredPromise[key];
+      }
+
       // A persisted All mode is restored before data.json lands; the lazy
       // catalog fetch must start as soon as the rows exist, not wait for a
       // row click (which would leave every detail cell degraded).
@@ -482,6 +551,58 @@
         ) {
           loadNonZdrCatalog();
         }
+      }
+
+      function rowIsRanked(row) {
+        if (!row) return false;
+        var value =
+          row.quality_index !== undefined ? row.quality_index : row.quality;
+        // Legacy data.json rows predate the quality key; keep them in the
+        // default view instead of silently hiding them.
+        if (value === undefined) return true;
+        return typeof value === "number" && isFinite(value);
+      }
+
+      function qualityUnscoredAvailable() {
+        var block =
+          data &&
+          (mode === "zdr"
+            ? data.priorities_unscored
+            : data.priorities_nonzdr_unscored);
+        // Legacy data.json has no unscored block; inspect the ranked block.
+        if (!block) {
+          block =
+            data && (mode === "zdr" ? data.priorities : data.priorities_nonzdr);
+        }
+        if (!block) return false;
+        return Object.keys(block).some(function (name) {
+          var rows = Array.isArray(block[name]) ? block[name] : [];
+          return rows.some(function (row) {
+            return !rowIsRanked(row);
+          });
+        });
+      }
+
+      function applyQuality() {
+        var input = document.getElementById("quality-unscored-input");
+        var rankedLabel = document.getElementById("quality-label-ranked");
+        var unscoredLabel = document.getElementById("quality-label-unscored");
+        var switchEl = document.getElementById("quality-switch");
+        if (!input || !rankedLabel || !unscoredLabel) return;
+        var unscored = qualityView === "unscored";
+        input.checked = unscored;
+        rankedLabel.classList.toggle("active", !unscored);
+        unscoredLabel.classList.toggle("active", unscored);
+        if (switchEl) switchEl.hidden = !qualityUnscoredAvailable();
+      }
+
+      function setQualityView(next) {
+        if (next === qualityView) return;
+        qualityView = next;
+        if (next === "unscored") loadUnscoredCatalog();
+        applyQuality();
+        renderStatus();
+        if (data) render();
       }
 
       function quoteBadge(row) {
@@ -534,12 +655,16 @@
           loadNonZdrCatalog();
         }
         applyMode();
+        if (qualityView === "unscored" && (!data || qualityUnscoredAvailable())) {
+          loadUnscoredCatalog();
+        }
         if (consentGranted()) {
           writeModeCookie();
         } else if (shouldAskForConsent()) {
           pendingMode = mode;
           openConsentDialog();
         }
+        renderStatus();
         if (data) render();
       }
 
@@ -677,8 +802,8 @@
           if (unlabeledIndex === null) {
             if (typeof row.score === "number") {
               return (
-                "No AA quality measurement for this model; it scores 0 on " +
-                "quality and ranks on price, context, and age."
+                "No AA quality measurement for this model; quality does not " +
+                "contribute to its ranking, so it ranks on price, context, and age."
               );
             }
             return "No AA quality measurement for this model; QUAL stays blank.";
@@ -1392,15 +1517,33 @@
         // history/catalog before data.json lands; nonzdrAvailable() cannot
         // answer while data is null.
         if (data && mode === "all" && !nonzdrAvailable()) mode = "zdr";
+        if (data && qualityView === "unscored" && !qualityUnscoredAvailable()) {
+          qualityView = "ranked";
+        }
         applyMode();
+        applyQuality();
         var rows = data ? rowsFor(current) : [];
         var shown = mainExpanded ? rows : rows.slice(0, DEFAULT_MAIN_ROWS);
         var expandMain = document.getElementById("expand-main");
         expandMain.hidden = rows.length <= DEFAULT_MAIN_ROWS;
         expandMain.textContent = mainExpanded ? "Show fewer" : "Show more";
         els.tbody.textContent = "";
+        if (data && rows.length === 0) {
+          els.tbody.appendChild(
+            detailNoteRow(
+              qualityView === "unscored"
+                ? "No unscored models for this view."
+                : "No models for this view.",
+            ),
+          );
+        }
         var baseline = null;
-        if (mode === "zdr" && historyData && historyData.snapshots) {
+        if (
+          mode === "zdr" &&
+          qualityView === "ranked" &&
+          historyData &&
+          historyData.snapshots
+        ) {
           var today = data
             ? data.generated_at.slice(0, 10)
             : new Date().toISOString().slice(0, 10);
@@ -1519,7 +1662,14 @@
           tr.tabIndex = 0;
           tr.dataset.model = row.model;
           tr.setAttribute("role", "button");
-          var detailReady = mode === "zdr" || nonZdrState === "ready";
+          var unscoredDetail =
+            qualityView === "unscored" && hasUnscoredBlock();
+          var unscoredKey = mode === "zdr" ? "zdr" : "all";
+          var detailReady = unscoredDetail
+            ? mode === "zdr"
+              ? unscoredCatalogData !== null
+              : unscoredNonZdrCatalogData !== null
+            : mode === "zdr" || nonZdrState === "ready";
           if (!detailReady) tr.setAttribute("aria-disabled", "true");
           tr.setAttribute(
             "aria-expanded",
@@ -1527,10 +1677,19 @@
           );
           tr.addEventListener("click", function () {
             pendingRowFocus = row.model;
-            if (!detailReady && mode === "all") {
+            if (!detailReady) {
               endpointExpanded[row.model] = true;
-              if (nonZdrState === "idle" || nonZdrState === "failed") {
-                loadNonZdrCatalog();
+              if (unscoredDetail) {
+                if (
+                  unscoredState[unscoredKey] === "idle" ||
+                  unscoredState[unscoredKey] === "failed"
+                ) {
+                  loadUnscoredCatalog();
+                }
+              } else if (mode === "all") {
+                if (nonZdrState === "idle" || nonZdrState === "failed") {
+                  loadNonZdrCatalog();
+                }
               }
               render();
               return;
@@ -1542,10 +1701,19 @@
             if (ev.key !== "Enter" && ev.key !== " ") return;
             if (ev.key === " ") ev.preventDefault();
             pendingRowFocus = row.model;
-            if (!detailReady && mode === "all") {
+            if (!detailReady) {
               endpointExpanded[row.model] = true;
-              if (nonZdrState === "idle" || nonZdrState === "failed") {
-                loadNonZdrCatalog();
+              if (unscoredDetail) {
+                if (
+                  unscoredState[unscoredKey] === "idle" ||
+                  unscoredState[unscoredKey] === "failed"
+                ) {
+                  loadUnscoredCatalog();
+                }
+              } else if (mode === "all") {
+                if (nonZdrState === "idle" || nonZdrState === "failed") {
+                  loadNonZdrCatalog();
+                }
               }
               render();
               return;
@@ -1558,6 +1726,16 @@
             if (entry) {
               els.tbody.appendChild(depthDetailRow(entry, true));
               els.tbody.appendChild(endpointRow(entry, true));
+            } else if (unscoredDetail) {
+              var unscoredStep = unscoredState[unscoredKey];
+              if (unscoredStep === "idle") loadUnscoredCatalog();
+              els.tbody.appendChild(
+                detailNoteRow(
+                  unscoredStep === "idle" || unscoredStep === "loading"
+                    ? "Loading provider detail…"
+                    : "Provider detail unavailable.",
+                )
+              );
             } else if (mode === "zdr" && !catalogData && !catalogError) {
               els.tbody.appendChild(detailNoteRow("Loading provider detail…"));
             } else if (mode === "zdr") {
@@ -1618,7 +1796,7 @@
           // Null-guarded: the validator requires sched_note, but a
           // hand-edited catalog must not throw into the fetch .catch.
           var note = deal.sched_note ? String(deal.sched_note) : "";
-          var entry = findCatalogEntry(deal.model);
+          var entry = findEntryIn(catalogData, deal.model);
           var dealWithReasoning = Object.assign(
             {},
             deal,
@@ -1741,6 +1919,15 @@
             "All-providers details unavailable (catalog-nonzdr fetch failed)",
           );
         }
+        if (
+          qualityView === "unscored" &&
+          hasUnscoredBlock() &&
+          unscoredState[mode === "zdr" ? "zdr" : "all"] === "failed"
+        ) {
+          parts.push(
+            "Unscored details unavailable (catalog-unscored fetch failed)",
+          );
+        }
         if (!parts.length) {
           els.status.textContent = "";
           els.status.hidden = true;
@@ -1798,6 +1985,23 @@
         }
         applyView();
         applyMode();
+        applyQuality();
+
+        document
+          .getElementById("quality-unscored-input")
+          .addEventListener("change", function () {
+            setQualityView(this.checked ? "unscored" : "ranked");
+          });
+        document
+          .getElementById("quality-label-ranked")
+          .addEventListener("click", function () {
+            setQualityView("ranked");
+          });
+        document
+          .getElementById("quality-label-unscored")
+          .addEventListener("click", function () {
+            setQualityView("unscored");
+          });
 
         document
           .getElementById("mode-all-input")

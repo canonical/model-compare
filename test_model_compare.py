@@ -61,10 +61,17 @@ def make_args(**overrides):
         quality_ref=70.0,
         aa_api_key=None,
         no_require_tools=True,
+        include_non_chat=False,
+        include_free=False,
         exclude_free=False,
         include_batch=False,
         discount=False,
+        # Unit-test default: most tests exercise the pipeline, not the CLI
+        # default. parse_args() defaults require_quality on; quality tests
+        # pass it explicitly or use allow_unscored.
         require_quality=False,
+        allow_unscored=False,
+        only_unscored=False,
         no_zdr=False,
         safety_retention="none",
         no_cache=True,
@@ -1336,6 +1343,12 @@ def _endpoint(**overrides):
         "context_length": 262144,
         "status": 0,
         "service_tier": None,
+        "supports_tool_choice": {
+            "none": True,
+            "auto": True,
+            "required": True,
+            "function": True,
+        },
     }
     base.update(overrides)
     return base
@@ -1440,6 +1453,72 @@ def test_parse_endpoints_keeps_endpoint_capabilities():
     assert bad_ep["supported_parameters"] is None
 
 
+def test_parse_endpoints_keeps_supports_tool_choice():
+    ep = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        supports_tool_choice={
+                            "none": True,
+                            "auto": True,
+                            "required": False,
+                            "function": False,
+                        }
+                    )
+                ]
+            }
+        }
+    )[0]
+    assert ep["supports_tool_choice"] == {
+        "none": True,
+        "auto": True,
+        "required": False,
+        "function": False,
+    }
+    # A partial or malformed mode map is unknown, not a partial capability.
+    for bad in (
+        {"none": True, "auto": True},
+        {"none": "yes", "auto": True, "required": False, "function": False},
+        {"none": True, "auto": True, "required": False, "function": False, "x": 1},
+        None,
+    ):
+        parsed = mc.parse_endpoints(
+            {"data": {"endpoints": [_endpoint(supports_tool_choice=bad)]}}
+        )[0]
+        assert parsed["supports_tool_choice"] is None
+
+
+def test_site_validator_checks_supports_tool_choice():
+    pricing = {"prompt": 1.5e-7, "completion": 5e-7}
+    bsd._validate_catalog_endpoints([_endpoint(pricing=pricing)], "test")
+    with pytest.raises(ValueError, match="supports_tool_choice"):
+        bsd._validate_catalog_endpoints(
+            [
+                _endpoint(
+                    pricing=pricing,
+                    supports_tool_choice={"none": True, "auto": True},
+                )
+            ],
+            "test",
+        )
+    with pytest.raises(ValueError, match="supports_tool_choice"):
+        bsd._validate_catalog_endpoints(
+            [
+                _endpoint(
+                    pricing=pricing,
+                    supports_tool_choice={
+                        "none": True,
+                        "auto": True,
+                        "required": False,
+                        "function": 1,
+                    },
+                )
+            ],
+            "test",
+        )
+
+
 def test_baseline_eligible_requires_tools_on_endpoint():
     args = make_args(no_require_tools=False)
     without_tools = _endpoint(supported_parameters=["temperature", "top_p"])
@@ -1448,6 +1527,50 @@ def test_baseline_eligible_requires_tools_on_endpoint():
     assert mc.baseline_eligible(with_tools, "fp8", "z-ai", args)
     # Missing endpoint metadata falls back to the model-level gate.
     assert mc.baseline_eligible(_endpoint(), "fp8", "z-ai", args)
+
+
+def test_baseline_eligible_requires_none_and_auto_tool_choice_modes():
+    args = make_args(no_require_tools=False)
+    no_none = _endpoint(
+        supported_parameters=["tools", "tool_choice", "temperature"],
+        supports_tool_choice={
+            "none": False,
+            "auto": True,
+            "required": False,
+            "function": False,
+        },
+    )
+    no_auto = _endpoint(
+        supported_parameters=["tools", "tool_choice", "temperature"],
+        supports_tool_choice={
+            "none": True,
+            "auto": False,
+            "required": True,
+            "function": True,
+        },
+    )
+    both = _endpoint(
+        # tool_choice is deliberately absent from supported_parameters; the
+        # endpoint-only mode map is the authority.
+        supported_parameters=["tools", "temperature"],
+        supports_tool_choice={
+            "none": True,
+            "auto": True,
+            "required": False,
+            "function": False,
+        },
+    )
+    missing_modes = _endpoint(
+        supported_parameters=["tools", "tool_choice", "temperature"],
+        supports_tool_choice=None,
+    )
+    assert not mc.baseline_eligible(no_none, "fp8", "z-ai", args)
+    assert not mc.baseline_eligible(no_auto, "fp8", "z-ai", args)
+    assert not mc.baseline_eligible(missing_modes, "fp8", "z-ai", args)
+    assert mc.baseline_eligible(both, "fp8", "z-ai", args)
+    relaxed = make_args(no_require_tools=True)
+    assert mc.baseline_eligible(no_none, "fp8", "z-ai", relaxed)
+    assert mc.baseline_eligible(missing_modes, "fp8", "z-ai", relaxed)
 
 
 def test_baseline_eligible_rejects_tool_call_only_endpoint():
@@ -1783,7 +1906,7 @@ def test_fetch_model_endpoints_uses_v4_cache(monkeypatch):
     monkeypatch.setattr(mc, "save_cache", lambda *a, **k: None)
     monkeypatch.setattr(mc, "fetch_json", lambda *a, **k: {"data": {"endpoints": []}})
     mc.fetch_model_endpoints("z-ai/glm-5.3", make_args(no_cache=False, cache_ttl=60))
-    assert seen == ["endpoints-v4:z-ai_glm-5.3"]
+    assert seen == ["endpoints-v5:z-ai_glm-5.3"]
 
 
 def test_variant_detection_marker_and_zero_price():
@@ -1918,7 +2041,7 @@ def test_fetch_model_endpoints_round_trip(monkeypatch):
     assert calls == [mc.OPENROUTER_ENDPOINTS_URL.format(id="z-ai/glm")]
     assert eps == mc.parse_endpoints(payload)
     # Saved under the flattened v3 cache name ("/" -> "_", hyphen kept).
-    assert Path(mc.cache_path("endpoints-v4:z-ai_glm")).exists()
+    assert Path(mc.cache_path("endpoints-v5:z-ai_glm")).exists()
     # Second call: served from cache, no refetch.
     assert mc.fetch_model_endpoints("z-ai/glm", args) == eps
     assert len(calls) == 1
@@ -3642,7 +3765,10 @@ def test_run_catalog_text_generation_drop_passes_site_validator(monkeypatch, cap
         ),
     ]
     _stub_endpoint_pipeline(monkeypatch, models, {"z-ai/glm": _endpoint_stage_eps()})
-    assert mc.run(make_args(min_context=0, catalog=True), models, False) == 0
+    assert (
+        mc.run(make_args(min_context=0, catalog=True, include_free=True), models, False)
+        == 0
+    )
     doc = json.loads(capsys.readouterr().out)
     assert doc["pool"]["dropped"]["text generation"] == 1
     assert doc["filtered"] == [
@@ -3952,6 +4078,91 @@ def test_apply_endpoint_pricing_drops_tool_call_only_endpoint(monkeypatch):
                         quantization="fp8",
                         supported_parameters=["tools", "tool_choice"],
                         pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+                    )
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps)
+    models = [make_model(id="acme/a", name="Acme: A")]
+    candidates, dropped = mc.build_candidates(
+        models, args, {}, {"acme/a"}, [], zdr_strict_ids={"acme/a"}
+    )
+    assert dropped == {}
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert survivors == []
+    assert extra == {"no_baseline_eligible_endpoint": 1}
+
+
+def test_apply_endpoint_pricing_picks_cheapest_none_auto_endpoint(monkeypatch):
+    args = make_args(min_context=0, no_require_tools=False)
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Cheap",
+                        tag="cheap/fp8",
+                        quantization="fp8",
+                        supported_parameters=["tools", "tool_choice", "temperature"],
+                        supports_tool_choice={
+                            "none": False,
+                            "auto": True,
+                            "required": False,
+                            "function": False,
+                        },
+                        pricing={"prompt": "0.0000001", "completion": "0.0000002"},
+                    ),
+                    _endpoint(
+                        provider_name="Safe",
+                        tag="safe/fp8",
+                        quantization="fp8",
+                        # No tool_choice entry: the endpoint mode map proves it.
+                        supported_parameters=["tools", "temperature"],
+                        supports_tool_choice={
+                            "none": True,
+                            "auto": True,
+                            "required": False,
+                            "function": False,
+                        },
+                        pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+                    ),
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps)
+    models = [make_model(id="acme/a", name="Acme: A")]
+    candidates, dropped = mc.build_candidates(
+        models, args, {}, {"acme/a"}, [], zdr_strict_ids={"acme/a"}
+    )
+    assert dropped == {}
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert extra == {}
+    cand = survivors[0]
+    assert cand["price_in"] == pytest.approx(0.2)
+    assert cand["price_out"] == pytest.approx(0.4)
+    assert cand["steering"]["provider"]["order"][0] == "safe/fp8"
+    assert "cheap/fp8" in cand["steering"]["provider"]["ignore"]
+
+
+def test_apply_endpoint_pricing_drops_model_without_none_auto_endpoint(monkeypatch):
+    args = make_args(min_context=0, no_require_tools=False)
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp8",
+                        quantization="fp8",
+                        supported_parameters=["tools", "tool_choice", "temperature"],
+                        supports_tool_choice={
+                            "none": False,
+                            "auto": True,
+                            "required": False,
+                            "function": False,
+                        },
                     )
                 ]
             }
@@ -5587,6 +5798,146 @@ def test_build_candidates_drops_router_alias():
     assert dropped == {"malformed id": 1}
 
 
+@pytest.mark.parametrize(
+    "router_id", ["openrouter/auto", "openrouter/auto-code", "openrouter/free"]
+)
+def test_build_candidates_drops_openrouter_meta_models(router_id):
+    # openrouter/* is OpenRouter's own meta-model namespace (routers, a
+    # composite, and a request builder), not a fixed upstream model. Their
+    # price and quality depend on whatever they route to, so they are not
+    # comparable candidates.
+    models = [make_model(id=router_id, name="OpenRouter meta-model")]
+    filtered = []
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(),
+        {},
+        {router_id},
+        filtered,
+        zdr_strict_ids={router_id},
+    )
+    assert candidates == []
+    assert dropped == {"router": 1}
+    assert filtered == [
+        {"id": router_id, "name": "OpenRouter meta-model", "reasons": ["router"]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "model_id,name,description",
+    [
+        (
+            "openai/gpt-oss-safeguard-20b",
+            "OpenAI: gpt-oss-safeguard-20b",
+            "A safety reasoning model for content classification and policy work.",
+        ),
+        (
+            "meta-llama/llama-guard-4-12b",
+            "Meta: Llama Guard 4 12B",
+            "A classifier fine-tuned for content safety classification.",
+        ),
+        (
+            "nvidia/nemotron-3.5-content-safety",
+            "NVIDIA: Nemotron 3.5 Content Safety",
+            "A content safety model.",
+        ),
+        (
+            "acme/secure-embed",
+            "Acme: Secure Embed",
+            "An embedding model.",
+        ),
+        (
+            "qwen/qwen3-embedding-8b",
+            "Qwen: Qwen3 Embedding 8B",
+            "An embedding model.",
+        ),
+        (
+            "openai/text-embedding-3-large",
+            "OpenAI: Text Embedding 3 Large",
+            "An embedding model.",
+        ),
+        (
+            "qwen/qwen3-reranker-8b",
+            "Qwen: Qwen3 Reranker 8B",
+            "A reranking model.",
+        ),
+        (
+            "openai/omni-moderation-latest",
+            "OpenAI: Omni Moderation",
+            "A moderation model.",
+        ),
+        (
+            "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+            "NVIDIA: Nemotron Safety Guard",
+            "A safety classifier.",
+        ),
+    ],
+)
+def test_build_candidates_drops_non_chat_models_by_default(model_id, name, description):
+    models = [make_model(id=model_id, name=name, description=description)]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(),
+        {},
+        {model_id},
+        zdr_strict_ids={model_id},
+    )
+    assert candidates == []
+    assert dropped == {"non-chat": 1}
+
+
+def test_build_candidates_include_non_chat_keeps_specialized_models():
+    models = [
+        make_model(
+            id="openai/gpt-oss-safeguard-20b",
+            name="OpenAI: gpt-oss-safeguard-20b",
+            description="A safety reasoning model for content classification.",
+        )
+    ]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(include_non_chat=True),
+        {},
+        {"openai/gpt-oss-safeguard-20b"},
+        zdr_strict_ids={"openai/gpt-oss-safeguard-20b"},
+    )
+    assert [cand["id"] for cand in candidates] == ["openai/gpt-oss-safeguard-20b"]
+    assert dropped == {}
+
+
+@pytest.mark.parametrize(
+    "model_id,name,description",
+    [
+        (
+            "openai/gpt-6-luna",
+            "OpenAI: GPT-6 Luna",
+            "A fast model for chat, classification, and lightweight agentic work.",
+        ),
+        (
+            "openai/gpt-5",
+            "OpenAI: GPT-5",
+            "A general model with safety-tuning benefits.",
+        ),
+        (
+            "meta-llama/llama-4-scout",
+            "Meta: Llama 4 Scout",
+            "A general instruction-following model.",
+        ),
+    ],
+)
+def test_non_chat_filter_keeps_general_models(model_id, name, description):
+    models = [make_model(id=model_id, name=name, description=description)]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(),
+        {},
+        {model_id},
+        zdr_strict_ids={model_id},
+    )
+    assert [cand["id"] for cand in candidates] == [model_id]
+    assert dropped == {}
+
+
 def test_build_candidates_drops_malformed_id():
     models = [make_model(id="no-slash")]
     candidates, dropped = mc.build_candidates(
@@ -5675,8 +6026,43 @@ def test_build_candidates_drops_non_text_output():
     assert dropped["modality"] == 1
 
 
+def test_build_candidates_excludes_free_variants_by_default():
+    models = [make_model(id="acme/model-a:free")]
+    filtered = []
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(),
+        {},
+        {"acme/model-a:free"},
+        filtered,
+        zdr_strict_ids={"acme/model-a:free"},
+    )
+    assert candidates == []
+    assert dropped == {"free": 1}
+    assert filtered == [
+        {
+            "id": "acme/model-a:free",
+            "name": "Acme: Model A",
+            "reasons": ["free"],
+        }
+    ]
+
+
+def test_build_candidates_include_free_keeps_variants():
+    models = [make_model(id="acme/model-a:free")]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(include_free=True),
+        {},
+        {"acme/model-a:free"},
+        zdr_strict_ids={"acme/model-a:free"},
+    )
+    assert [cand["id"] for cand in candidates] == ["acme/model-a:free"]
+    assert dropped == {}
+
+
 def test_build_candidates_requires_tools_when_asked():
-    models = [make_model(supported_parameters=["tools"])]  # missing tool_choice
+    models = [make_model(supported_parameters=["temperature"])]
     candidates, dropped = mc.build_candidates(
         models,
         make_args(no_require_tools=False),
@@ -5686,6 +6072,27 @@ def test_build_candidates_requires_tools_when_asked():
     )
     assert candidates == []
     assert dropped["tool calling"] == 1
+
+
+def test_build_candidates_keeps_tools_only_model_for_endpoint_check():
+    # Nova Premier advertises tools without tool_choice at model level; its
+    # endpoints report all tool-choice modes. The endpoint stage must decide.
+    models = [
+        make_model(
+            id="amazon/nova-premier-v1",
+            supported_parameters=["tools", "temperature", "max_tokens"],
+        )
+    ]
+    candidates, dropped = mc.build_candidates(
+        models,
+        make_args(no_require_tools=False),
+        {},
+        {"amazon/nova-premier-v1"},
+        zdr_strict_ids={"amazon/nova-premier-v1"},
+    )
+    assert [cand["id"] for cand in candidates] == ["amazon/nova-premier-v1"]
+    assert dropped == {}
+    assert candidates[0]["tool_calling"] is True
 
 
 def test_build_candidates_drops_tool_call_only_model():
@@ -5723,7 +6130,7 @@ def test_build_candidates_drops_scaledown_toolcall_issue_54():
     ]
     candidates, dropped = mc.build_candidates(
         models,
-        make_args(no_require_tools=False),
+        make_args(no_require_tools=False, include_free=True),
         {},
         {"scaledown/toolcall:free"},
         zdr_strict_ids={"scaledown/toolcall:free"},
@@ -6973,7 +7380,14 @@ def test_best_prints_provider_qualified_id(monkeypatch, capsys):
     # The endpoint stage fetches per candidate: one eligible endpoint keeps
     # the model in the pool (offline stub, like every other fetcher here).
     monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: [_endpoint()])
-    argv = ["--best", "--no-cache", "--min-context", "0", "--no-require-tools"]
+    argv = [
+        "--best",
+        "--allow-unscored",
+        "--no-cache",
+        "--min-context",
+        "0",
+        "--no-require-tools",
+    ]
     assert mc.main(argv) == 0
     assert capsys.readouterr().out.strip() == "openrouter/acme/model-a"
 
@@ -7019,7 +7433,15 @@ def test_table_mode_prints_composed_quality_note(monkeypatch, capsys):
     # The endpoint stage fetches per candidate: one eligible endpoint keeps
     # both models in the pool (offline stub, like every other fetcher here).
     monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: [_endpoint()])
-    argv = ["--top", "1", "--no-cache", "--min-context", "0", "--no-require-tools"]
+    argv = [
+        "--top",
+        "1",
+        "--allow-unscored",
+        "--no-cache",
+        "--min-context",
+        "0",
+        "--no-require-tools",
+    ]
     assert mc.main(argv) == 0
     captured = capsys.readouterr()
     # Per-source counts + as_of + index version when known. The OR
@@ -12227,6 +12649,10 @@ def test_catalog_envelope():
     assert p["max_age_days"] == 0.0
     assert p["zdr_required"] is True
     assert p["require_tools"] is False  # make_args default
+    assert p["require_quality"] is False
+    assert p["allow_unscored"] is False
+    assert p["include_non_chat"] is False
+    assert p["include_free"] is False
     assert p["exclude_free"] is False
     assert p["include_batch"] is False
     assert p["byok"] is False
@@ -14157,6 +14583,22 @@ def test_parse_args_no_pager_flag():
 def test_parse_args_flex_defaults_off():
     assert mc.parse_args([]).flex is False
     assert mc.parse_args(["--flex"]).flex is True
+
+
+def test_parse_args_include_free_defaults_off():
+    assert mc.parse_args([]).include_free is False
+    assert mc.parse_args(["--include-free"]).include_free is True
+
+
+def test_parse_args_include_non_chat_defaults_off():
+    assert mc.parse_args([]).include_non_chat is False
+    assert mc.parse_args(["--include-non-chat"]).include_non_chat is True
+
+
+def test_parse_args_quality_filter_defaults_on():
+    assert mc.parse_args([]).require_quality is True
+    assert mc.parse_args([]).allow_unscored is False
+    assert mc.parse_args(["--allow-unscored"]).allow_unscored is True
 
 
 def test_parse_args_flex_help_mentions_standard_default():
@@ -17153,10 +17595,77 @@ def test_require_quality_filters_unscored_models(monkeypatch, capsys):
         "schedules_by_id": {},
     }
     _stub_quality_run(monkeypatch, models, catalog=catalog)
+    # Quality filtering is on; parse_args supplies the CLI default.
     assert mc.run(make_args(require_quality=True), models, False) == 0
     out = capsys.readouterr().out
     assert "acme/scored" in out
     assert "acme/unscored" not in out
+
+
+def test_allow_unscored_keeps_unscored_models(monkeypatch, capsys):
+    stamp = "2026-10-23T13:15:00Z"
+    models = [
+        make_model(id="acme/scored", name="Acme: Scored"),
+        make_model(id="acme/unscored", name="Acme: Unscored"),
+    ]
+    catalog = {
+        "by_id": {
+            "acme/scored": {
+                "index": 50.0,
+                "source": "aa",
+                "as_of": stamp,
+                "effort": "none",
+            }
+        },
+        "depths_by_id": {
+            "acme/scored": {
+                "default_effort": "none",
+                "depths": {"none": {"effort": "none", "index": 50.0, "as_of": stamp}},
+            }
+        },
+        "schedules_by_id": {},
+    }
+    _stub_quality_run(monkeypatch, models, catalog=catalog)
+    assert (
+        mc.run(make_args(require_quality=True, allow_unscored=True), models, False) == 0
+    )
+    out = capsys.readouterr().out
+    assert "acme/scored" in out
+    assert "acme/unscored" in out
+
+
+def test_only_unscored_keeps_unscored_rows_and_empty_json(monkeypatch, capsys):
+    stamp = "2026-10-23T13:15:00Z"
+    models = [
+        make_model(id="acme/scored", name="Acme: Scored"),
+        make_model(id="acme/unscored", name="Acme: Unscored"),
+    ]
+    catalog = {
+        "by_id": {
+            "acme/scored": {
+                "index": 50.0,
+                "source": "aa",
+                "as_of": stamp,
+                "effort": "none",
+            }
+        },
+        "depths_by_id": {
+            "acme/scored": {
+                "default_effort": "none",
+                "depths": {"none": {"effort": "none", "index": 50.0, "as_of": stamp}},
+            }
+        },
+        "schedules_by_id": {},
+    }
+    _stub_quality_run(monkeypatch, models, catalog=catalog)
+    assert mc.run(make_args(only_unscored=True), models, False) == 0
+    out = capsys.readouterr().out
+    assert "acme/unscored" in out
+    assert "acme/scored" not in out
+
+    _stub_quality_run(monkeypatch, models[:1], catalog=catalog)
+    assert mc.run(make_args(only_unscored=True, json=True), models[:1], False) == 0
+    assert json.loads(capsys.readouterr().out) == []
 
 
 def test_require_quality_keeps_promoted_unlabeled_model_by_default(monkeypatch, capsys):
@@ -17191,14 +17700,14 @@ def test_require_quality_keeps_promoted_unlabeled_model_by_default(monkeypatch, 
         )
         == 2
     )
-    assert "require-quality" in capsys.readouterr().err
+    assert "quality filter" in capsys.readouterr().err
 
 
 def test_require_quality_empty_pool_exits_2(monkeypatch, capsys):
     models = [make_model(id="acme/unscored")]
     _stub_quality_run(monkeypatch, models, catalog={"by_id": {}})
     assert mc.run(make_args(require_quality=True), models, False) == 2
-    assert "require-quality" in capsys.readouterr().err
+    assert "allow-unscored" in capsys.readouterr().err
 
 
 def test_run_off_peak_uses_published_schedule_quality(monkeypatch, capsys):

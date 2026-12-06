@@ -193,10 +193,13 @@
             One more wrinkle: suffixes like <code>:free</code> (rate-limited free
             tier) and <code>:batch</code> (asynchronous batch jobs) are separate
             listings on OpenRouter with their own limits, context windows, and
-            pricing. A <code>:free</code> model listing whose endpoints are all
-            zero-priced and not themselves tagged <code>:free</code>/<code>:batch</code>
-            is a genuinely free model and can rank; a zero-priced endpoint of a
-            paid model is a variant, so it never sets that model's quote.
+            pricing. <code>:free</code> listings are excluded by default because
+            of those rate limits; an explicit opt-in keeps them. A
+            <code>:free</code> model listing whose endpoints are all zero-priced
+            and not themselves tagged <code>:free</code>/<code>:batch</code>
+            is a genuinely free model and can rank with that opt-in; a
+            zero-priced endpoint of a paid model is a variant, so it never sets
+            that model's quote.
             <code>:batch</code> listings are opt-in on the command line because
             interactive coding needs live replies. Treat variants as distinct
             models — don't pair a variant ID with another row's routing block.
@@ -218,12 +221,13 @@
             score is not used and <code>QUAL</code> stays blank.
           </p>
           <p>
-            A model with no quality record at all scores zero on quality as long
-            as at least one other model in the table has a score; it can still
-            rank on price, context, and age. If no model has any quality score,
-            quality is left out of the ranking weights altogether, so the
-            remaining factors decide the order. The CLI's
-            <code>--require-quality</code> flag drops unmeasured models instead.
+            Models with no quality record are excluded by default. An explicit
+            opt-in includes them: they score zero on quality as long as at least
+            one other model in the table has a score, and can still rank on
+            price, context, and age. If no model has any quality score, quality
+            is left out of the ranking weights altogether, so the remaining
+            factors decide the order. The picks page defaults to Ranked; flip
+            the Ranked/Unscored switch to see unmeasured models separately.
           </p>
         </div>
 
@@ -249,13 +253,26 @@
               wall mid-task.
             </li>
             <li>
+              <strong>Non-chat models:</strong> safety classifiers, rerankers,
+              embedding models, and speech models are excluded by default. The
+              list is curated because OpenRouter has no category field for them;
+              an explicit opt-in includes them.
+            </li>
+            <li>
+              <strong>OpenRouter meta-models:</strong> the routers, composites,
+              and utilities under the <code>openrouter/*</code> namespace are not
+              compared; their price and quality depend on whatever they route to.
+            </li>
+            <li>
               <strong>Tool calling, text generation and prompt context:</strong>
               the model must support tools and advertise at least one
-              text-generation parameter, and the endpoint that sets its quote
-              must itself advertise both (when it supplies its own parameter
-              list; missing endpoint metadata falls back to the model-level
-              check) and accept the requested prompt size. A tool-call-only
-              constrained-decoding model is never quoted.
+              text-generation parameter, and the quote must come from the
+              cheapest endpoint that reports both <code>none</code> and
+              <code>auto</code> tool-choice modes, carries a generation
+              parameter, and accepts the requested prompt size.
+              <code>none</code> lets an agent stop tool calls for a final text
+              answer; <code>auto</code> lets it choose tools normally. A
+              tool-call-only constrained-decoding model is never quoted.
             </li>
             <li>
               <strong>Endpoint policy:</strong> BYOK-only endpoints need
@@ -264,11 +281,12 @@
               is not ZDR.
             </li>
             <li>
-              <strong>Free listings:</strong> a zero-priced endpoint of a paid
-              model is a variant and never the quoted endpoint. A genuinely free
-              model (every endpoint zero-priced, including a
-              <code>:free</code> listing) can still rank; a command-line option
-              drops those if you prefer.
+              <strong>Free listings:</strong> <code>:free</code> model variants
+              are excluded by default because OpenRouter rate-limits free-model
+              requests; an explicit opt-in keeps them. A genuinely free model
+              without the suffix can still rank unless the zero-price filter is
+              set, which drops all zero-priced candidates. A zero-priced endpoint
+              of a paid model is a variant and never the quoted endpoint.
             </li>
           </ul>
           <p>
@@ -434,8 +452,8 @@
           <p>
             The site rebuilds every three hours. History keeps up to ten daily
             snapshots and compares exactly seven days back, within the top 20
-            only. The 7-DAY column is tracked for the ZDR view; the All-providers
-            view leaves it blank. <code>new</code> means the model entered the top 20, not that it
+            only. The 7-DAY column is tracked for the ZDR ranked view; the
+            All-providers and Unscored views leave it blank. <code>new</code> means the model entered the top 20, not that it
             is new to OpenRouter. History starts blank for a week after a
             ranking-definition change.
           </p>

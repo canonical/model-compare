@@ -14,8 +14,9 @@ the most capability per dollar today. Data sources:
     republished AA benchmarks for non-reasoning models, then to nothing.
     A default run also uses a finite AA index measured without an effort
     label as the last tier (quality_effort: null); an explicit effort never
-    does. Models with no quality record at all rank on price/context/age
-    with quality_score 0; --require-quality drops them instead.
+    does. Models with no quality record are excluded by default;
+    --allow-unscored keeps them with quality_score 0 so they rank on
+    price/context/age.
 
 Ranking: every criterion is normalized to [0, 1] and combined with
 priority-dependent weights:
@@ -178,6 +179,8 @@ CATALOG_DROP_REASONS = (
     "modality",
     "tool calling",
     "text generation",
+    "router",
+    "non-chat",
     "expired",
     "age",
     "reasoning effort",
@@ -226,6 +229,46 @@ TEXT_GENERATION_PARAMETERS = frozenset(
         "verbosity",
     }
 )
+
+# OpenRouter carries no category field that distinguishes a general chat model
+# from a safety classifier, reranker, embedding model, or speech model. Match
+# known families and narrow description phrases only: generic "safety" or
+# "classification" would catch ordinary models that advertise safety tuning or
+# classification workloads.
+NON_CHAT_MODEL_PATTERNS = (
+    r"(?:^|/)llama-guard(?:-|\s|$)",
+    r"(?:^|/)gpt-oss-safeguard(?:-|\s|$)",
+    r"(?:^|/)nemotron.*-content-safety(?:-|\s|$)",
+    r"(?:^|/)(?:moderation|rerank|reranking|embedding|embed|whisper|"
+    r"transcribe|text-to-speech|speech-to-text)(?:-|\s|$)",
+)
+NON_CHAT_DESCRIPTION_PHRASES = (
+    "content safety classification",
+    "safety classifier",
+    "safety reasoning model",
+    "content moderation model",
+    "moderation model",
+    "reranking model",
+    "embedding model",
+    "text classification model",
+)
+
+
+def is_non_chat_model(model) -> bool:
+    """True for known safety/classifier and other specialized non-chat models."""
+    if not isinstance(model, dict):
+        return False
+    model_id = model.get("id") if isinstance(model.get("id"), str) else ""
+    name = model.get("name") if isinstance(model.get("name"), str) else ""
+    haystack = f"{model_id} {name}".lower()
+    if any(re.search(pattern, haystack) for pattern in NON_CHAT_MODEL_PATTERNS):
+        return True
+    description = (
+        model.get("description") if isinstance(model.get("description"), str) else ""
+    )
+    description = description.lower()
+    return any(phrase in description for phrase in NON_CHAT_DESCRIPTION_PHRASES)
+
 
 PAREN_RE = re.compile(r"\([^)]*\)")
 PROVIDER_PREFIX_RE = re.compile(r"^[^:\s]{1,30}:\s*")
@@ -714,9 +757,10 @@ def parse_endpoints(payload) -> list[dict]:
     machinery parses the entries itself. Fields beyond the verified
     per-entry shape are dropped, and the parse keeps `status` as-is (the
     caller filters). It also keeps the endpoint's own capability metadata
-    (`supported_parameters`, `max_prompt_tokens`, `context_length`) so the
-    baseline gate can require the quoted endpoint to support tools, advertise
-    a text-generation parameter, and fit the requested context window, not just
+    (`supported_parameters`, `supports_tool_choice`, `max_prompt_tokens`,
+    `context_length`) so the baseline gate can require the quoted endpoint to
+    support tools and the requested tool-choice modes, advertise a
+    text-generation parameter, and fit the requested context window, not just
     the model as a whole. Non-positive
     integer context claims are preserved so the capability gate fails closed
     instead of treating them as unknown.
@@ -749,6 +793,16 @@ def parse_endpoints(payload) -> list[dict]:
             isinstance(param, str) and param for param in params
         ):
             params = None
+        raw_modes = entry.get("supports_tool_choice")
+        modes = None
+        if (
+            isinstance(raw_modes, dict)
+            and set(raw_modes) == {"none", "auto", "required", "function"}
+            and all(isinstance(value, bool) for value in raw_modes.values())
+        ):
+            modes = {
+                key: raw_modes[key] for key in ("none", "auto", "required", "function")
+            }
         endpoints.append(
             {
                 "provider_name": entry.get("provider_name"),
@@ -779,6 +833,7 @@ def parse_endpoints(payload) -> list[dict]:
                 "max_completion_tokens": max_completion,
                 "max_prompt_tokens": max_prompt,
                 "supported_parameters": params,
+                "supports_tool_choice": modes,
                 "status": entry.get("status"),
                 "service_tier": entry.get("service_tier"),
             }
@@ -788,9 +843,10 @@ def parse_endpoints(payload) -> list[dict]:
 
 def endpoint_cache_name(model_id: str) -> str:
     """The one cache key both the fetch and the stale-annotation read use."""
-    # v4 adds pricing.discount (and the non-negative price parse); an older
-    # payload would make DISC blank and --discount drop every cached model.
-    return f"endpoints-v4:{model_id.replace('/', '_')}"
+    # v5 adds supports_tool_choice; an older payload lacks the mode map the
+    # baseline gate now requires, so it must not be reused. v4 added
+    # pricing.discount (and the non-negative price parse).
+    return f"endpoints-v5:{model_id.replace('/', '_')}"
 
 
 def fetch_model_endpoints(model_id: str, args) -> list[dict]:
@@ -1235,13 +1291,24 @@ def _endpoint_capabilities_ok(endpoint, args) -> bool:
     supported_parameters list is present and non-empty: a tool-call-only
     constrained-decoding endpoint can never return content, so it is not
     quoted even under --no-require-tools.
+
+    When tools are required, the endpoint must also report both `none` and
+    `auto` tool-choice modes. `none` is the final-step switch an agent uses
+    to stop tool calls and answer in text; `auto` is normal tool selection.
+    A missing or malformed mode map cannot prove either mode and is rejected.
     """
     params = endpoint.get("supported_parameters")
-    if isinstance(params, (list, tuple, set, frozenset)):
-        if not getattr(args, "no_require_tools", True) and (
-            "tools" not in params or "tool_choice" not in params
+    modes = endpoint.get("supports_tool_choice")
+    if not getattr(args, "no_require_tools", True):
+        if isinstance(params, (list, tuple, set, frozenset)) and "tools" not in params:
+            return False
+        if not (
+            isinstance(modes, dict)
+            and modes.get("none") is True
+            and modes.get("auto") is True
         ):
             return False
+    if isinstance(params, (list, tuple, set, frozenset)):
         if params and not supports_text_generation(params):
             return False
     min_context = getattr(args, "min_context", 0)
@@ -1341,9 +1408,10 @@ def baseline_eligible(
     True iff the endpoint's tier passes the gate (standard always; flex
     only with --flex; priority/ultrafast/unknown never), it is live
     (status == 0), not a variant, passes the schedule gate, advertises the
-    capabilities the run requires (tool calling unless --no-require-tools;
-    text generation whenever supported_parameters is non-empty; enough prompt
-    context when --min-context is above zero), is ZDR-compliant
+    capabilities the run requires (tools plus both `none` and `auto`
+    tool-choice modes unless --no-require-tools; text generation whenever
+    supported_parameters is non-empty; enough prompt context when
+    --min-context is above zero), is ZDR-compliant
     when a ZDR policy is supplied (``model_id`` + ``zdr_policy``; see
     endpoint_zdr_allowed), passes the frontend-reported endpoint policy when
     supplied (``endpoint_policy``; see endpoint_policy_allowed), and then
@@ -1357,10 +1425,12 @@ def baseline_eligible(
 
     The capability checks use the endpoint's own metadata when the API
     supplies it. A missing ``supported_parameters`` list falls back to the
-    model-level gate (the model already passed build_candidates' tool and
-    text-generation filters); a present list without "tools"/"tool_choice"
-    rejects the endpoint when tools are required, and a non-empty list
-    without any TEXT_GENERATION_PARAMETERS entry rejects it unconditionally
+    model-level tools list, but the endpoint's ``supports_tool_choice`` map is
+    always required when tools are required: it must be a complete boolean
+    map with both ``none`` and ``auto`` true. A present ``supported_parameters``
+    list without "tools" rejects the endpoint; ``tool_choice`` need not be
+    repeated there when the mode map proves it. A non-empty list without any
+    TEXT_GENERATION_PARAMETERS entry rejects the endpoint unconditionally
     even under ``--no-require-tools``. The context check uses ``max_prompt_tokens`` when present,
     else ``context_length``; an endpoint that advertises less than
     ``--min-context`` cannot serve the requested prompt and is rejected.
@@ -6232,6 +6302,16 @@ def build_candidates(
             drop("malformed id", model_id, safe_name, list_filtered=False)
             continue
         seen_ids.add(model_id)
+        # openrouter/* is OpenRouter's own meta-model namespace (routers, a
+        # composite, and a request builder), not a fixed upstream model. Their
+        # price and quality depend on whatever they route to, so they are not
+        # comparable candidates.
+        if model_id.startswith("openrouter/"):
+            drop("router", model_id, safe_name)
+            continue
+        if not getattr(args, "include_non_chat", False) and is_non_chat_model(model):
+            drop("non-chat", model_id, safe_name)
+            continue
         context = coerce_int(model.get("context_length"), 0)
         if context < 0 or context < args.min_context:
             drop("context", model_id, safe_name)
@@ -6273,12 +6353,13 @@ def build_candidates(
             drop("reasoning effort", model_id, safe_name)
             continue
         price_in, price_out = eff["price_in"], eff["price_out"]
-        if args.exclude_free and model_id.endswith(":free"):
-            # Explicit :free variant listings always belong to the free tier;
-            # dropping them here avoids wasting an endpoint fetch or
+        if not getattr(args, "include_free", False) and model_id.endswith(":free"):
+            # Explicit :free variant listings are the class OpenRouter
+            # rate-limits as free-model requests; they are excluded by
+            # default. Dropping them here avoids wasting an endpoint fetch or
             # misclassifying them as no_baseline_eligible_endpoint. Bare
             # $0-headline listings proceed to apply_endpoint_pricing so paid
-            # baselines survive and $0/$0 baselines drop there.
+            # baselines survive and $0/$0 baselines drop under --exclude-free.
             drop("free", model_id, safe_name)
             continue
         if not args.include_batch and model_id.endswith(":batch"):
@@ -6314,7 +6395,11 @@ def build_candidates(
         params = (
             raw_params if isinstance(raw_params, (list, tuple, set, frozenset)) else []
         )
-        tool_calling = "tools" in params and "tool_choice" in params
+        # The model-level list is an aggregate prefilter. `tools` alone is
+        # enough to reach the endpoint stage; the endpoint gate proves the
+        # concrete tool-choice modes, so a model whose aggregate omits
+        # `tool_choice` but whose endpoints support it is not dropped here.
+        tool_calling = "tools" in params
         if require_tools and not tool_calling:
             drop("tool calling", model_id, safe_name)
             continue
@@ -8058,6 +8143,13 @@ def build_catalog(
             "zdr_required": not args.no_zdr,
             "allow_safety_retention": getattr(args, "safety_retention", "none"),
             "require_tools": not args.no_require_tools,
+            "require_quality": bool(
+                getattr(args, "require_quality", True)
+                and not getattr(args, "allow_unscored", False)
+            ),
+            "allow_unscored": getattr(args, "allow_unscored", False),
+            "include_non_chat": getattr(args, "include_non_chat", False),
+            "include_free": getattr(args, "include_free", False),
             "exclude_free": args.exclude_free,
             "include_batch": args.include_batch,
             "byok": getattr(args, "byok", False),
@@ -8695,9 +8787,25 @@ def parse_args(argv=None):
         ),
     )
     filters.add_argument(
+        "--include-non-chat",
+        action="store_true",
+        help=(
+            "include safety/classifier and other specialized non-chat models "
+            "(excluded by default)"
+        ),
+    )
+    filters.add_argument(
+        "--include-free",
+        action="store_true",
+        help=(
+            "include ':free' model variants (excluded by default because "
+            "OpenRouter rate-limits free-model requests)"
+        ),
+    )
+    filters.add_argument(
         "--exclude-free",
         action="store_true",
-        help="drop zero-cost listings such as rate-limited :free variants",
+        help="drop all zero-cost candidates, including genuinely free models",
     )
     filters.add_argument(
         "--include-batch",
@@ -8710,10 +8818,21 @@ def parse_args(argv=None):
         help="only list models with an active discount",
     )
     filters.add_argument(
+        "--allow-unscored",
+        action="store_true",
+        help="include models without an AA quality record (default: scored "
+        "models only)",
+    )
+    filters.add_argument(
+        "--only-unscored",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    filters.add_argument(
         "--require-quality",
         action="store_true",
-        help="only rank models with an AA quality record (an unlabeled "
-        "measurement counts in a default run; drops QUAL=- models)",
+        default=True,
+        help=argparse.SUPPRESS,
     )
     filters.add_argument(
         "--no-zdr",
@@ -8784,6 +8903,8 @@ def parse_args(argv=None):
         parser.error("--best cannot be combined with --json")
     if args.catalog and (args.best or args.json):
         parser.error("--catalog cannot be combined with --best or --json")
+    if args.catalog and args.only_unscored:
+        parser.error("--catalog cannot be combined with --only-unscored")
     return args
 
 
@@ -8960,7 +9081,22 @@ def run(args, models, or_cached) -> int:
         catalog_depths=catalog_depths,
         requested_effort=args.reasoning_effort,
     )
-    if args.require_quality:
+    if getattr(args, "only_unscored", False):
+        candidates = [cand for cand in candidates if cand["id"] not in quality_by_id]
+        # The scored records belong to the excluded pool; keeping them would
+        # make the footer and catalog sources report matches for zero rows.
+        quality_by_id = {}
+        quality_source_by_id = {}
+        if not candidates:
+            if args.json:
+                print_json([])
+                return 0
+            warn(
+                "no models without a measured quality score; the scored-only "
+                "pool has no unscored rows"
+            )
+            return 2
+    elif args.require_quality and not getattr(args, "allow_unscored", False):
         kept = []
         for cand in candidates:
             if cand["id"] in quality_by_id:
@@ -8977,9 +9113,9 @@ def run(args, models, or_cached) -> int:
         candidates = kept
         if not candidates:
             warn(
-                "no models satisfy --require-quality: every survivor lacks a "
-                "measured quality score; drop the flag or check the quality "
-                "source"
+                "no models satisfy the quality filter: every survivor lacks a "
+                "measured quality score; pass --allow-unscored or check the "
+                "quality source"
             )
             return 2
     weights = compute_scores(candidates, args, quality_by_id)

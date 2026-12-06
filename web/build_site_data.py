@@ -167,6 +167,8 @@ CATALOG_DROP_REASONS = (
     "modality",
     "tool calling",
     "text generation",
+    "router",
+    "non-chat",
     "expired",
     "age",
     "reasoning effort",
@@ -515,6 +517,15 @@ def _validate_catalog_endpoints(endpoints, label) -> None:
                 raise ValueError(
                     f"{sub} supported_parameters must be a list of non-empty strings or null"
                 )
+        modes = endpoint.get("supports_tool_choice")
+        if modes is not None and (
+            not isinstance(modes, dict)
+            or set(modes) != {"none", "auto", "required", "function"}
+            or any(not isinstance(value, bool) for value in modes.values())
+        ):
+            raise ValueError(
+                f"{sub} supports_tool_choice must be a complete boolean mode map or null"
+            )
         max_completion = endpoint.get("max_completion_tokens")
         if max_completion is not None and (
             not isinstance(max_completion, int)
@@ -1652,7 +1663,8 @@ def order_rows(rows, ranking) -> list:
 # (thinking depth): quality_effort and default_effort join the required row
 # keys; the nested reasoning block stays catalog-only and is dropped here.
 # v4 (endpoint-level ZDR): zdr_status joins the required row keys, and the
-# additive priorities_nonzdr block appears.
+# additive priorities_nonzdr block appears. The optional unscored blocks are
+# additive to the same version.
 DATA_SCHEMA_VERSION = 4
 
 
@@ -1733,6 +1745,8 @@ def build_data(
     revision=None,
     nonzdr_priorities=None,
     nonzdr_catalog=None,
+    unscored_priorities=None,
+    nonzdr_unscored_priorities=None,
 ) -> dict:
     """Validate the rows and wrap them into the data.json document.
 
@@ -1749,6 +1763,12 @@ def build_data(
     that the catalog ranks but the row query returned empty is an error (a
     transient CLI divergence must not ship an empty tab). Without it the rows
     pass through verbatim; a genuinely empty catalog keeps the switch hidden.
+
+    unscored_priorities and nonzdr_unscored_priorities are the optional
+    Ranked/Unscored switch blocks. Each keeps only rows whose quality is null
+    in the producer's priority order; an empty block is valid and keeps the
+    switch hidden. They are additive data.json keys, so the ranked priorities
+    mapping remains the downstream contract.
 
     revision, when given, is the short commit hash of the source that built
     this document; it is stamped as source_revision (an additive field) so the
@@ -1799,6 +1819,27 @@ def build_data(
                 nonzdr_rows[name] = order_rows(nonzdr_rows[name], rankings)
             except ValueError as exc:
                 raise ValueError(f"nonzdr priority {name!r}: {exc}") from None
+
+    def _unscored_rows(block, label):
+        result = {}
+        for name in PRIORITIES:
+            rows = (block or {}).get(name, [])
+            # Validate the raw list first so a malformed block fails loudly
+            # instead of being read as an empty block.
+            _validate_rows(f"{label}_{name}", rows, allow_empty=True)
+            result[name] = [row for row in rows if row.get("quality_index") is None]
+        return result
+
+    unscored_rows = (
+        _unscored_rows(unscored_priorities, "unscored")
+        if unscored_priorities is not None
+        else None
+    )
+    nonzdr_unscored_rows = (
+        _unscored_rows(nonzdr_unscored_priorities, "nonzdr_unscored")
+        if nonzdr_unscored_priorities is not None
+        else None
+    )
     # data.json rows stay lean: the producer's nested reasoning block is
     # catalog-only (the site's depth table joins it from catalog.json), so it
     # is dropped before the rows are projected into the document. steering
@@ -1833,6 +1874,22 @@ def build_data(
         },
         "schedules": project_schedules(catalog) if catalog is not None else [],
     }
+    if unscored_rows is not None:
+        document["priorities_unscored"] = {
+            name: [
+                {key: value for key, value in row.items() if key != "reasoning"}
+                for row in unscored_rows[name]
+            ]
+            for name in PRIORITIES
+        }
+    if nonzdr_unscored_rows is not None:
+        document["priorities_nonzdr_unscored"] = {
+            name: [
+                {key: value for key, value in row.items() if key != "reasoning"}
+                for row in nonzdr_unscored_rows[name]
+            ]
+            for name in PRIORITIES
+        }
     if revision is not None:
         document["source_revision"] = revision
     return document
@@ -1888,9 +1945,25 @@ def main(argv=None) -> int:
         "All-providers catalog is empty too)",
     )
     parser.add_argument(
+        "--unscored-priority",
+        action="append",
+        default=[],
+        metavar="NAME=FILE",
+        help="priority name and its model_compare.py --json --only-unscored "
+        "output file; only quality-null rows are kept",
+    )
+    parser.add_argument(
         "--nonzdr-catalog-file",
         help="raw model_compare.py --catalog --no-zdr output; validated and "
         "used as the All-providers row ordering authority",
+    )
+    parser.add_argument(
+        "--nonzdr-unscored-priority",
+        action="append",
+        default=[],
+        metavar="NAME=FILE",
+        help="All-providers priority name and its --json --only-unscored "
+        "output file; only quality-null rows are kept",
     )
     parser.add_argument(
         "--revision",
@@ -1961,6 +2034,23 @@ def main(argv=None) -> int:
                     f"duplicate --nonzdr-priority {name!r} (want each priority once)"
                 )
             nonzdr_priorities[name] = rows
+        unscored_priorities = {}
+        for pair in args.unscored_priority:
+            name, rows = parse_priority_pair(pair)
+            if name in unscored_priorities:
+                raise ValueError(
+                    f"duplicate --unscored-priority {name!r} (want each priority once)"
+                )
+            unscored_priorities[name] = rows
+        nonzdr_unscored_priorities = {}
+        for pair in args.nonzdr_unscored_priority:
+            name, rows = parse_priority_pair(pair)
+            if name in nonzdr_unscored_priorities:
+                raise ValueError(
+                    f"duplicate --nonzdr-unscored-priority {name!r} "
+                    "(want each priority once)"
+                )
+            nonzdr_unscored_priorities[name] = rows
         data = build_data(
             best,
             priorities,
@@ -1969,6 +2059,8 @@ def main(argv=None) -> int:
             revision=args.revision,
             nonzdr_priorities=nonzdr_priorities or None,
             nonzdr_catalog=nonzdr_catalog,
+            unscored_priorities=unscored_priorities or None,
+            nonzdr_unscored_priorities=nonzdr_unscored_priorities or None,
         )
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
