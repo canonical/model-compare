@@ -3782,7 +3782,7 @@ def test_run_catalog_text_generation_drop_passes_site_validator(monkeypatch, cap
 
 
 def test_catalog_schema_versions_are_in_lockstep():
-    assert mc.VERSION == "0.7.15"
+    assert mc.VERSION == "0.7.16"
     assert mc.CATALOG_QUALITY_SCHEMA_VERSION == mc.CATALOG_SCHEMA_VERSION == 6
     assert (
         mc.CATALOG_QUALITY_SCHEMA_VERSION
@@ -14719,7 +14719,7 @@ def test_version_flag():
         check=True,
     )
     # Literal pin: a release that forgets to bump VERSION fails here.
-    assert proc.stdout.strip() == "model-compare 0.7.15"
+    assert proc.stdout.strip() == "model-compare 0.7.16"
 
 
 # ---------------------------------------------------------------------------

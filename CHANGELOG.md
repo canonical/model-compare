@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.16] - 2026-12-06
+
+### Added
+
+- Tool version is `model-compare 0.7.16`.
+- `baseline_precision` records the quantization of the endpoint that actually
+  sets the ranked price. PREC, the site endpoint detail, and LiteLLM strict
+  routing use it, with `default_precision` kept as the model-level fallback.
+  Ported from PR #57 by er0s3c.
+
+### Fixed
+
+- PREC no longer reports the model-level default precision when the quoted
+  endpoint uses a different quantization, including duplicate endpoint tags.
+
 ## [0.7.15] - 2026-12-06
 
 ### Added
