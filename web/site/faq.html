@@ -59,12 +59,12 @@
             also has to come from a zero-data-retention endpoint that advertises
             the required tools and prompt context and passes OpenRouter's
             endpoint-policy gates (BYOK, moderation, deranked and training). The
-            <code>PREC</code> column shows the model-level baseline precision
-            across its live non-variant endpoints — the maker's highest disclosed
-            format, or the best available when the maker discloses none;
-            <code>n/a</code> means nothing is known. <code>PREC</code> is not
-            necessarily the precision of the endpoint that sets the price, and it
-            is the same in both views.
+            <code>PREC</code> column shows the precision of the endpoint that
+            actually sets the quote — the endpoint's number format, not the
+            model-level best available elsewhere. <code>n/a</code> means that
+            quoted endpoint's format is unknown. <code>PREC</code> can differ
+            between the ZDR and All-providers views because the quoted endpoints
+            differ.
           </p>
           <p>
             A trailing <code>!</code> (for example, <code>fp8!</code>) is a rough
@@ -86,16 +86,16 @@
         <div class="faq-item">
           <h3 id="prec-na">Why does PREC say n/a?</h3>
           <p>
-            It means no live provider disclosed a recognized number format. That
-            does not automatically remove the model. An endpoint run by the model
-            maker, or by an official partner host, can still set the baseline when
-            its format is unknown. A third-party endpoint with an unknown format
-            cannot.
+            It means the endpoint that set the quote did not disclose a
+            recognized number format. That does not automatically remove the
+            model. An endpoint run by the model maker, or by an official partner
+            host, can still set the baseline when its format is unknown. A
+            third-party endpoint with an unknown format cannot.
           </p>
           <p>
-            <code>n/a</code> means no live endpoint in the derivation universe
-            disclosed a recognized format. It is a gap in the data, not a claim
-            that the model runs at full precision.
+            <code>n/a</code> means the quoted endpoint did not disclose a
+            recognized format. It is a gap in the data, not a claim that the model
+            runs at full precision.
           </p>
         </div>
 

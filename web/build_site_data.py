@@ -37,6 +37,7 @@ ROW_KEYS = (
     # quant_note last). print_json always emits them -- pre-endpoint
     # candidates degrade to null -- so the missing-key check below
     # demands them on every row.
+    "baseline_precision",
     "default_precision",
     "risk_flag",
     "price_spread",
@@ -238,6 +239,7 @@ CATALOG_ENTRY_KEYS = (
     # Schema v3 additive blocks (Task 8/9): the producer emits all four on
     # every entry, null when the candidate skipped the endpoint stage.
     "endpoints",
+    "baseline_precision",
     "default_precision",
     "advertised_pricing",
     "annotations",
@@ -1247,6 +1249,16 @@ def validate_catalog(document) -> None:
                 f"models[{i}] default_precision must be a precision-ladder key "
                 f"or null: {default_precision!r}"
             )
+        if "baseline_precision" in entry:
+            baseline_precision = entry["baseline_precision"]
+            if baseline_precision is not None and (
+                not isinstance(baseline_precision, str)
+                or baseline_precision not in PRECISION_LADDER
+            ):
+                raise ValueError(
+                    f"models[{i}] baseline_precision must be a precision-ladder "
+                    f"key or null: {baseline_precision!r}"
+                )
         _validate_catalog_endpoints(entry["endpoints"], f"models[{i}] endpoints")
         _validate_catalog_advertised_pricing(
             entry["advertised_pricing"], f"models[{i}] advertised_pricing"
@@ -1734,6 +1746,15 @@ def _validate_rows(name, rows, *, allow_empty) -> None:
         missing = [key for key in ROW_KEYS if key not in row]
         if missing:
             raise ValueError(f"{name}[{i}] is missing keys: {', '.join(missing)}")
+        baseline_precision = row.get("baseline_precision")
+        if baseline_precision is not None and (
+            not isinstance(baseline_precision, str)
+            or baseline_precision not in PRECISION_LADDER
+        ):
+            raise ValueError(
+                f"{name}[{i}] baseline_precision must be a precision-ladder "
+                f"key or null: {baseline_precision!r}"
+            )
 
 
 def build_data(

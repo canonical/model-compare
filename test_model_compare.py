@@ -4146,6 +4146,80 @@ def test_apply_endpoint_pricing_picks_cheapest_none_auto_endpoint(monkeypatch):
     assert "cheap/fp8" in cand["steering"]["provider"]["ignore"]
 
 
+def test_apply_endpoint_pricing_records_the_quoted_precision(monkeypatch):
+    args = make_args(min_context=0, no_require_tools=False)
+    modes = {"none": True, "auto": True, "required": False, "function": False}
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme/fp4",
+                        quantization="fp4",
+                        supported_parameters=["tools", "temperature"],
+                        supports_tool_choice=modes,
+                        pricing={"prompt": "0.0000005", "completion": "0.000001"},
+                    ),
+                    _endpoint(
+                        provider_name="Partner",
+                        tag="partner/fp8",
+                        quantization="fp8",
+                        supported_parameters=["tools", "temperature"],
+                        supports_tool_choice=modes,
+                        pricing={"prompt": "0.0000002", "completion": "0.0000004"},
+                    ),
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps)
+    models = [make_model(id="acme/a", name="Acme: A")]
+    candidates, dropped = mc.build_candidates(
+        models, args, {}, {"acme/a"}, [], zdr_strict_ids={"acme/a"}
+    )
+    assert dropped == {}
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert extra == {}
+    cand = survivors[0]
+    assert cand["default_precision"] == "fp4"
+    assert cand["baseline_precision"] == "fp8"
+    assert mc.fmt_prec(cand) == "fp8"
+    assert cand["price_in"] == pytest.approx(0.2)
+    assert cand["price_out"] == pytest.approx(0.4)
+
+
+def test_apply_endpoint_pricing_records_unknown_baseline_precision(monkeypatch):
+    args = make_args(min_context=0, no_require_tools=False)
+    modes = {"none": True, "auto": True, "required": False, "function": False}
+    eps = mc.parse_endpoints(
+        {
+            "data": {
+                "endpoints": [
+                    _endpoint(
+                        provider_name="Acme",
+                        tag="acme",
+                        quantization="unknown",
+                        supported_parameters=["tools", "temperature"],
+                        supports_tool_choice=modes,
+                    )
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(mc, "fetch_model_endpoints", lambda mid, a: eps)
+    models = [make_model(id="acme/a", name="Acme: A")]
+    candidates, dropped = mc.build_candidates(
+        models, args, {}, {"acme/a"}, [], zdr_strict_ids={"acme/a"}
+    )
+    assert dropped == {}
+    survivors, extra = mc.apply_endpoint_pricing(candidates, args, [])
+    assert extra == {}
+    cand = survivors[0]
+    assert cand["baseline_precision"] is None
+    assert mc.fmt_prec(cand) == "n/a"
+
+
 def test_apply_endpoint_pricing_drops_model_without_none_auto_endpoint(monkeypatch):
     args = make_args(min_context=0, no_require_tools=False)
     eps = mc.parse_endpoints(
@@ -4430,6 +4504,31 @@ def test_fetch_failure_drops_model_with_stale_annotations(monkeypatch):
     assert "annotations" not in nocache
 
 
+def test_fmt_prec_uses_the_quoted_endpoint_precision():
+    assert (
+        mc.fmt_prec(
+            {
+                "default_precision": "fp4",
+                "baseline_precision": "fp8",
+                "annotations": {},
+            }
+        )
+        == "fp8"
+    )
+    assert (
+        mc.fmt_prec(
+            {
+                "default_precision": "fp4",
+                "baseline_precision": None,
+                "annotations": {},
+            }
+        )
+        == "n/a"
+    )
+    # Legacy candidates that never reached the endpoint stage fall back.
+    assert mc.fmt_prec({"default_precision": "fp4", "annotations": {}}) == "fp4"
+
+
 def test_json_rows_carry_new_additive_keys(monkeypatch, capsys):
     args = make_args(min_context=0)
     monkeypatch.setattr(
@@ -4449,7 +4548,8 @@ def test_json_rows_carry_new_additive_keys(monkeypatch, capsys):
     # with Task 12b's steering trailing them all (an extra key NOT in
     # ROW_KEYS; the row check is missing-key-only, so it passes through).
     assert all(key in row for key in bsd.ROW_KEYS)
-    assert list(row)[-7:] == [
+    assert list(row)[-8:] == [
+        "baseline_precision",
         "default_precision",
         "risk_flag",
         "price_spread",
@@ -4458,6 +4558,7 @@ def test_json_rows_carry_new_additive_keys(monkeypatch, capsys):
         "zdr_status",
         "steering",
     ]
+    assert row["baseline_precision"] == "fp8"
     assert row["default_precision"] == "fp8"
     assert row["risk_flag"] is True
     assert row["price_spread"] == pytest.approx(0.5)
@@ -12708,6 +12809,7 @@ def test_catalog_entry_shape():
             "steering",
             "max_output_tokens",
             "input_modalities",
+            "baseline_precision",
             # additive: model-level retention tier and quote fact
             "safety_retention",
             "zdr_status",

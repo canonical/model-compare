@@ -593,7 +593,8 @@ and `--best` still prints only the opencode id (`openrouter/<model>`, built
 from a single provider prefix constant in `model_compare.py`). `--json` rows
 carry both `model` (bare catalog id) and `opencode_model` (provider-qualified
 id), `discount_pct` (the `DISC` column's display string, e.g., `25%` or `--`),
-the quality provenance fields (`quality_source`, `quality_as_of`,
+`baseline_precision` (the quoted endpoint's format, or null when unknown) and
+`default_precision` (the model-level derivation), the quality provenance fields (`quality_source`, `quality_as_of`,
 `quality_drift`, `quality_or_index`, `quality_or_as_of`, `quality_effort`,
 `default_effort`, `preferred_effort`, `effort_basis`, `highest_supported`;
 `quality_effort: null` means a measured-but-unlabeled record,
@@ -637,8 +638,8 @@ only its `priorities` mapping (rows with a string `model` id, optional
 `quality_index`, optional `discount`), and pins its schema. `data.json` is
 now v4: `priorities` keeps the existing row shape and meaning (the
 `quality_index` semantics described below), while `priorities_nonzdr`,
-`priorities_unscored`, `priorities_nonzdr_unscored`, and `zdr_status` are
-additive. Its `ARTIFACT_SCHEMA_VERSION` pin (1 today; issue
+`priorities_unscored`, `priorities_nonzdr_unscored`, the
+`baseline_precision` row key, and `zdr_status` are additive. Its `ARTIFACT_SCHEMA_VERSION` pin (1 today; issue
 #21 tracks the in-flight bump to 2) needs to reach 4 in the same window,
 tracked in `canonical/agent-provisioner#638`; the backend fails closed until
 then and keeps its previous snapshot. The
@@ -775,7 +776,8 @@ block, `scores` —
 the four component scores plus
 `overall` for all three priorities, so downstream consumers never re-run
 the scorer — the v3 additive per-model blocks `endpoints`,
-`default_precision`, `advertised_pricing`, `annotations`, the additive
+`baseline_precision`, `default_precision`, `advertised_pricing`,
+`annotations`, the additive
 `zdr_status` (the quoted endpoint's own ZDR-list status; null when the policy
 was unavailable) (plus `steering`, below).
 
@@ -857,6 +859,10 @@ The other per-model additive blocks:
   fail-closed.
   The per-model endpoint cache key is
   `endpoints-v5:<id>`; the stale-annotation read uses the same helper.
+- `baseline_precision` — the quantization of the endpoint that actually sets
+  the ranked price, or `null` when unknown. `PREC`, the site endpoint detail,
+  and LiteLLM strict routing read it; `default_precision` remains the
+  model-level derivation below.
 - `default_precision` — the model-level baseline precision derived from the
   live non-variant endpoints that pass the schedule gate (the maker's own
   best, else the best available). It is not necessarily the precision of the
@@ -963,7 +969,8 @@ v6. The `max_output_tokens`, `input_modalities`, cache-rate and endpoint
 `max_completion_tokens` fields are additive, so v6 stays 6; the validator
 checks them only when present so pre-change catalogs still load.
 `data.json` is at schema 4: `priorities_nonzdr`, `priorities_unscored`,
-`priorities_nonzdr_unscored`, and the per-row `zdr_status` are additive, but
+`priorities_nonzdr_unscored`, the per-row `baseline_precision`, and the
+per-row `zdr_status` are additive, but
 the document version moved with the site's All-providers contract; existing
 `priorities` rows keep their meaning. Downstream consumers
 that pin the document version must accept 4. `highlights.json` stays at
