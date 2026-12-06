@@ -97,28 +97,39 @@ changes.
 Below-minimum context, non-text outputs (image/audio), listings without
 tool-calling support (`--no-require-tools` to relax), tool-call-only listings
 that advertise no text-generation parameter (constrained-decoding models that
-never return content), unparseable/negative prices, expired listings,
-`:batch` variants (asynchronous completion — no good for interactive agents;
-`--include-batch` to keep them), models without
+never return content), known safety/classifier and other specialized non-chat
+models (`--include-non-chat` to keep them), OpenRouter meta-models
+(`openrouter/*` routers, composites and utilities that do not name a fixed
+upstream model), unparseable/negative prices, expired listings,
+`:free` variants (the class OpenRouter rate-limits as free-model requests;
+`--include-free` to keep them), `:batch` variants (asynchronous completion —
+no good for interactive agents; `--include-batch` to keep them), models without
 a zero-data-retention (ZDR) endpoint by default (`--no-zdr` to consider
-everything), (with `--exclude-free`) zero-priced/free candidates (including
-rate-limited `:free` listings), and (with
-`--reasoning-effort <effort>`) models that cannot run the selected effort.
+everything), (with `--exclude-free`) all zero-priced candidates, including
+genuinely free models, and (with `--reasoning-effort <effort>`) models that
+cannot run the selected effort.
 
 The baseline endpoint must also carry the capability the model advertised:
-when the endpoint's own `supported_parameters` list omits `tools` or
-`tool_choice`, it is not quoted while tools are required; when that list
-advertises no text-generation parameter, it is not quoted even under
-`--no-require-tools`, because a tool-call-only endpoint never returns content;
-when either its `max_prompt_tokens` or its `context_length` is non-positive or
-below `--min-context`, it cannot serve the requested prompt and is not quoted.
-Missing endpoint metadata falls back to the model-level check. The
-`max_prompt_tokens` rule is deliberately stricter than the catalog context
-filter: `context_length` is prompt plus completion capacity, so an endpoint
-can advertise a 1M window and still be unable to accept a 1M-token prompt.
-Several OpenAI endpoints sit just below the 1M prompt floor (922k) while
-their total window is 1.05M; they are dropped rather than quoted as 1M-context
-models that cannot serve the job.
+when tools are required it must advertise `tools`, and its separate
+`supports_tool_choice` map must report both `none` and `auto` true. `none` is
+the final-step switch that stops tool calls and forces a text answer; `auto`
+is normal tool selection. The endpoint's `supported_parameters` need not
+repeat `tool_choice` when the mode map proves it. A missing or malformed mode
+map fails closed, as does a present `supported_parameters` list with no
+text-generation parameter (even under `--no-require-tools`). The quote is the
+cheapest endpoint that passes these gates, so the published price, PREC and
+tier belong to that endpoint, not to a cheaper sibling that cannot disable
+tools. Missing `supported_parameters` metadata falls back to the model-level
+tools list, but the mode map is still required.
+
+When either the endpoint's `max_prompt_tokens` or its `context_length` is
+non-positive or below `--min-context`, it cannot serve the requested prompt
+and is not quoted. The `max_prompt_tokens` rule is deliberately stricter than
+the catalog context filter: `context_length` is prompt plus completion
+capacity, so an endpoint can advertise a 1M window and still be unable to
+accept a 1M-token prompt. Several OpenAI endpoints sit just below the 1M
+prompt floor (922k) while their total window is 1.05M; they are dropped rather
+than quoted as 1M-context models that cannot serve the job.
 
 The frontend `models/find` rows also carry per-endpoint policy flags the
 public endpoint payload lacks. A baseline endpoint whose row is marked
@@ -152,13 +163,15 @@ sibling. The frontend listing only covers the endpoints the site shows, so
 an endpoint absent from both entries is allowed (fail-open on unknown
 policy, fail-closed on a known rejection).
 
-A genuinely free model — one whose endpoints are all zero-priced — keeps a
-baseline: the zero-price "variant" rule identifies a cheap variant of a
-*paid* model, so it only applies when the model has at least one paid
-endpoint. It still passes the same ZDR, context and tool gates as any other
-model, so a non-ZDR free model normally ranks only under `--no-zdr`.
-`--exclude-free` drops models whose quoted baseline endpoint is zero-priced
-(applied post-baseline alongside `--discount`).
+`:free` variants are dropped at the model stage by default (the class
+OpenRouter rate-limits as free-model requests); `--include-free` keeps them.
+A genuinely free model without the suffix — one whose endpoints are all
+zero-priced — keeps a baseline: the zero-price "variant" rule identifies a
+cheap variant of a *paid* model, so it only applies when the model has at
+least one paid endpoint. It still passes the same ZDR, context and tool gates
+as any other model, so a non-ZDR free model normally ranks only under
+`--no-zdr`. `--exclude-free` additionally drops models whose quoted baseline
+endpoint is zero-priced (applied post-baseline alongside `--discount`).
 
 ## Quality sources and reconciliation
 
@@ -348,10 +361,11 @@ with `as_of`), `published-catalog-v2` (the hydration envelope, including enriche
 `filtered` entries). Payloads cached under earlier keys predate those fields and
 are never read. The source label `api` was renamed `aa` with the reconciliation; consumers
 (`web/build_site_data.py`) accept exactly `aa`/`catalog`/`openrouter`.
-Models with no quality record at all score 0 on the quality criterion when
-another model has one; if no model has any quality record, the quality weight
-is dropped and the remaining weights renormalize. `--quality-ref` controls
-how generous the quality normalization is.
+Models with no quality record at all are excluded by default. `--allow-unscored`
+keeps them: they score 0 on the quality criterion when another model has one;
+if no model has any quality record, the quality weight is dropped and the
+remaining weights renormalize. `--quality-ref` controls how generous the
+quality normalization is.
 
 ## Caching
 
@@ -430,11 +444,13 @@ including a missing one, does not count (fail closed). The website's
 `zdr=true` model filter matches this at the model level, but the list is per
 variant, so non-ZDR variants of a ZDR model are excluded — NVIDIA's `:free`
 endpoints, for example, train on prompts and are not listed, while their paid
-twins are. The default filter therefore excludes `:free` variants without a
-ZDR endpoint of their own, and `:batch` variants as well: the list currently
-has no `:batch` ids, so `--include-batch` keeps nothing unless `--no-zdr` is
-also given (by default `:batch` ids are dropped as `batch`; with
-`--include-batch` they are dropped as `not ZDR` instead). The list and the
+twins are. The default filter drops every `:free` variant at the model stage;
+the ZDR distinction matters under `--include-free`, where a `:free` variant
+without a ZDR endpoint of its own still drops as `not ZDR`. `:batch` variants
+drop as well: the list currently has no `:batch` ids, so `--include-batch`
+keeps nothing unless `--no-zdr` is also given (by default `:batch` ids are
+dropped as `batch`; with `--include-batch` they are dropped as `not ZDR`
+instead). The list and the
 previous source (the `models/find?zdr=true` frontend filter) also differ in
 other ids, in both directions; in a comparison on 2026-10-08, none of the ids
 only the list had was a text-output model, and almost all of the text-output
@@ -506,9 +522,12 @@ were active; they are additive and carry the run's defaults on the site.
 
 ## The published site: ZDR and All providers
 
-The site publishes two catalogs of the same schema, both validated by
-`web/build_site_data.py`: `catalog.json` from the default ZDR run, and
-`catalog-nonzdr.json` from `--catalog --no-zdr --zdr-facts`. `--zdr-facts` is
+The site publishes four catalogs of the same schema, all validated by
+`web/build_site_data.py`: `catalog.json` from the default ZDR run,
+`catalog-nonzdr.json` from `--catalog --no-zdr --zdr-facts`, and
+`catalog-unscored.json` / `catalog-unscored-nonzdr.json` as detail-only
+artifacts for the Ranked/Unscored switch. The detail catalogs never feed the
+ranked priorities or history. `--zdr-facts` is
 an internal flag: it fetches the ZDR policy only to annotate each quote with
 `zdr_status` (`strict`, `safety-retention`, `listed-unknown`, `not-listed`, or
 `null` when no policy was available) and never gates a quote. The field is
@@ -516,18 +535,21 @@ additive on catalog entries and on `--json` rows, so the catalog stays schema
 6. `--no-zdr` without `--zdr-facts` keeps its old behaviour: no ZDR fetch,
 null facts, no badges.
 
-`data.json` is v4: `priorities` carries the ZDR rows and the additive
-`priorities_nonzdr` block carries the All-providers rows. Every row carries
-`zdr_status`; the site shows `SR` in both views and `ZDR` only in All providers
+`data.json` is v4: `priorities` carries the ZDR ranked rows and the additive
+`priorities_nonzdr` block carries the All-providers ranked rows. The additive
+`priorities_unscored` and `priorities_nonzdr_unscored` blocks carry only
+quality-null rows for the site's Ranked/Unscored switch; an empty block hides
+the switch, and the ranked `priorities` mapping remains the downstream
+contract. Every row carries `zdr_status`; the site shows `SR` in both views and `ZDR` only in All providers
 (in the ZDR view the badge would be redundant). The retired `ZDR*`/`SR*`
 base-inference badge is not part of this contract: the backend's ZDR match is
 exact, so only the quoted endpoint's own listing decides the badge. A missing
 badge means the endpoint is not listed, its retention flag is unknown, or the
 build had no policy data.
 
-The All-providers catalog is fetched lazily on the first flip; provider detail
-loads on first use. `best.txt`, history, highlights, deals and the LiteLLM
-artifacts remain ZDR-canonical. The publish gate is split: endpoint fetch
+The All-providers catalog and the unscored detail catalogs are fetched lazily
+on first use; provider detail loads with them. `best.txt`, history, highlights,
+deals and the LiteLLM artifacts remain ZDR-canonical. The publish gate is split: endpoint fetch
 failures must stay at or under 5% of the entered pool, and semantic endpoint
 drops (`no_baseline_eligible_endpoint`) at or under 75%; the non-ZDR catalog
 has its own 50% wipe gate and requires a real non-ZDR identity
@@ -614,8 +636,9 @@ catalog — feeds internal Canonical tooling: tokens.canonical.com (the
 only its `priorities` mapping (rows with a string `model` id, optional
 `quality_index`, optional `discount`), and pins its schema. `data.json` is
 now v4: `priorities` keeps the existing row shape and meaning (the
-`quality_index` semantics described below), while `priorities_nonzdr` and
-`zdr_status` are additive. Its `ARTIFACT_SCHEMA_VERSION` pin (1 today; issue
+`quality_index` semantics described below), while `priorities_nonzdr`,
+`priorities_unscored`, `priorities_nonzdr_unscored`, and `zdr_status` are
+additive. Its `ARTIFACT_SCHEMA_VERSION` pin (1 today; issue
 #21 tracks the in-flight bump to 2) needs to reach 4 in the same window,
 tracked in `canonical/agent-provisioner#638`; the backend fails closed until
 then and keeps its previous snapshot. The
@@ -649,7 +672,8 @@ break the plugin's v6 reader for no shape change.
 Top level: `schema_version`, `tool`, `generated_at`, `parameters` (all knobs,
 including the requested `reasoning_effort`, `allow_safety_retention` — the
 mode the run applied, one of `none`/`google`/`all`, inert under `--no-zdr` —
-plus the **effective**
+the quality/free/non-chat filters (`require_quality`, `allow_unscored`,
+`include_non_chat`, `include_free`, `exclude_free`), plus the **effective**
 per-priority `weights` — reproducing `scores.overall`
 needs nothing else), `sources` (`openrouter`, `aa` with `mode`
 `aa`/`catalog`/`none` — the run's quality chain, not a match outcome; see
@@ -820,7 +844,9 @@ The other per-model additive blocks:
   `"unknown"` or `null`), `pricing` (`prompt`, `completion` — USD per token —
   plus nullable `input_cache_read`/`input_cache_write`/`input_cache_write_1h`
   and the raw `overrides` list), `context_length`,
-  `max_completion_tokens`, `status`
+  `max_completion_tokens`, `max_prompt_tokens`, `supported_parameters`,
+  `supports_tool_choice` (a complete `none`/`auto`/`required`/`function`
+  boolean map, or `null` when the API omits or malforms it), `status`
   (`0` = live; OpenRouter's `EndpointStatus` enum otherwise lists only
   negative values) and `service_tier`. `service_tier` is the tier authority:
   `null`/`default`/`standard` -> standard, `flex` -> flex,
@@ -830,7 +856,7 @@ The other per-model additive blocks:
   `/prime`) that disagrees with the field classifies the endpoint as unknown,
   fail-closed.
   The per-model endpoint cache key is
-  `endpoints-v3:<id>`; the stale-annotation read uses the same helper.
+  `endpoints-v5:<id>`; the stale-annotation read uses the same helper.
 - `default_precision` — the model-level baseline precision derived from the
   live non-variant endpoints that pass the schedule gate (the maker's own
   best, else the best available). It is not necessarily the precision of the
@@ -902,14 +928,14 @@ the tool counts internally:
 
 ```
 malformed id, context, pricing, schedule, free, batch, no discount, not ZDR,
-safety retention, modality, tool calling, text generation, expired, age,
-reasoning effort, no quality, no_baseline_eligible_endpoint,
+safety retention, modality, tool calling, text generation, router, non-chat,
+expired, age, reasoning effort, no quality, no_baseline_eligible_endpoint,
 endpoint_fetch_failed
 ```
 
-`no quality` is produced by `--require-quality` after quality resolution, so
-the default ranking keeps its documented zero-quality policy and users can opt
-into a benchmarked-only shortlist.
+`no quality` is produced by the default quality filter after quality
+resolution; `--allow-unscored` disables it and restores the documented
+zero-quality policy.
 
 The `schedule` reason is fail-closed by design: a model whose
 `pricing.overrides` time windows do not tile the week exactly (or whose
@@ -936,9 +962,10 @@ use v6; the web catalog validator in `web/build_site_data.py` also requires
 v6. The `max_output_tokens`, `input_modalities`, cache-rate and endpoint
 `max_completion_tokens` fields are additive, so v6 stays 6; the validator
 checks them only when present so pre-change catalogs still load.
-`data.json` is at schema 4: `priorities_nonzdr` and the per-row `zdr_status`
-are additive, but the document version moved with the site's All-providers
-contract; existing `priorities` rows keep their meaning. Downstream consumers
+`data.json` is at schema 4: `priorities_nonzdr`, `priorities_unscored`,
+`priorities_nonzdr_unscored`, and the per-row `zdr_status` are additive, but
+the document version moved with the site's All-providers contract; existing
+`priorities` rows keep their meaning. Downstream consumers
 that pin the document version must accept 4. `highlights.json` stays at
 schema 1.
 The v5 cutover moved the catalog, data and history gates together: `quality`

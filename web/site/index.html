@@ -36,21 +36,21 @@
         type="button"
         data-priority="balanced"
         class="active"
-        title="Rank by value for money. Weights: quality 40%, price 40%, context 10%, age 10%."
+        title="Rank by value for money. Weights: quality 40%, price 40%, context 10%, age 10%. The Unscored view omits quality."
       >
         balanced
       </button>
       <button
         type="button"
         data-priority="price"
-        title="Rank by the cheapest sensible pick. Weights: quality 20%, price 60%, context 10%, age 10%."
+        title="Rank by the cheapest sensible pick. Weights: quality 20%, price 60%, context 10%, age 10%. The Unscored view omits quality."
       >
         price
       </button>
       <button
         type="button"
         data-priority="quality"
-        title="Rank by capability first. Weights: quality 60%, price 20%, context 10%, age 10%."
+        title="Rank by capability first. Weights: quality 60%, price 20%, context 10%, age 10%. The Unscored view omits quality."
       >
         quality
       </button>
@@ -70,6 +70,23 @@
           <span class="slider round"></span>
         </label>
         <span class="mode-label" id="mode-label-all">All</span>
+      </span>
+      <span
+        id="quality-switch"
+        class="mode-switch"
+        title="Ranked: models with an Artificial Analysis quality score. Unscored: models without one; they are hidden from the default ranking so they cannot skew it."
+      >
+        <span class="mode-label active" id="quality-label-ranked">Ranked</span>
+        <label class="switch">
+          <input
+            type="checkbox"
+            id="quality-unscored-input"
+            role="switch"
+            aria-label="Show unscored models"
+          />
+          <span class="slider round"></span>
+        </label>
+        <span class="mode-label" id="quality-label-unscored">Unscored</span>
       </span>
       <span id="generated-top" class="stamp" title="When this data was fetched (UTC)."></span>
       <button
@@ -97,7 +114,7 @@
       <thead>
         <tr>
           <th title="Ranking position">RANK</th>
-          <th title="Rank change in the last 7 days (tracked for the ZDR view only)">7-DAY</th>
+          <th title="Rank change in the last 7 days (tracked for the ZDR ranked view only; blank in All-providers and Unscored)">7-DAY</th>
           <th title="Provider-qualified model id">MODEL</th>
           <th
             class="hide-simple"
@@ -247,6 +264,6 @@
       </div>
     </div>
 
-    <script src="app.js?v=0.8.0-12" defer></script>
+    <script src="app.js?v=0.8.0-13" defer></script>
   </body>
 </html>

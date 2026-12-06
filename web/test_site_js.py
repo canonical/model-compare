@@ -236,7 +236,7 @@ def test_site_references_the_external_assets():
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
     assert '<link rel="stylesheet" href="style.css?v=0.8.0-11" />' in html
-    assert '<script src="app.js?v=0.8.0-12" defer></script>' in html
+    assert '<script src="app.js?v=0.8.0-13" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -1921,6 +1921,7 @@ def test_render_unlabeled_row_expert_simple_and_degraded():
     out = run_js(
         "(function () {"
         f" data = {json.dumps(data_fix)};"
+        ' qualityView = "unscored";'
         " catalogData = null;"
         ' view = "expert"; render();'
         " var degExp = els.tbody.children[0];"
@@ -2071,7 +2072,8 @@ def test_faq_explains_unlabeled_quality_is_scored_in_default_run():
     faq = re.sub(r"\s+", " ", (SITE_DIR / "faq.html").read_text())
     assert "still uses that score in a default run" in faq
     assert "does not affect the ranking" not in faq
-    assert "no quality record at all" in faq
+    assert "no quality record" in faq
+    assert "excluded by default" in faq
 
 
 def test_render_expanded_row_shows_depth_before_endpoints():
@@ -2924,7 +2926,7 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-12" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-13" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index
@@ -2942,6 +2944,142 @@ MODE_ROW = dict(
     SIMPLE_VIEW_ROW,
     zdr_status="strict",
 )
+
+
+def test_rows_for_filters_ranked_and_unscored():
+    expr = """
+    (function () {
+      data = {
+        priorities: {
+          balanced: [
+            {id: "ranked", quality_index: 50},
+            {id: "unscored", quality_index: null},
+            {id: "missing"}
+          ]
+        }
+      };
+      mode = "zdr";
+      qualityView = "ranked";
+      var ranked = rowsFor("balanced").map(function (row) { return row.id; });
+      qualityView = "unscored";
+      var unscored = rowsFor("balanced").map(function (row) { return row.id; });
+      return {ranked: ranked, unscored: unscored};
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == {
+        "ranked": ["ranked", "missing"],
+        "unscored": ["unscored"],
+    }
+
+
+def test_rows_for_uses_the_additive_unscored_block():
+    expr = """
+    (function () {
+      data = {
+        priorities: {balanced: [{id: "ranked", quality_index: 50}]},
+        priorities_unscored: {balanced: [{id: "unscored", quality_index: null}]}
+      };
+      mode = "zdr";
+      qualityView = "unscored";
+      return rowsFor("balanced").map(function (row) { return row.id; });
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == ["unscored"]
+
+
+def test_unscored_view_blanks_the_seven_day_movement():
+    row = dict(SIMPLE_VIEW_ROW)
+    row.update({"quality_index": None, "quality_effort": None})
+    data_fix = {
+        "generated_at": "2026-12-06T00:00:00Z",
+        "priorities": {"balanced": []},
+        "priorities_unscored": {"balanced": [row]},
+        "schedules": [],
+    }
+    history_fix = {
+        "snapshots": {
+            "2026-11-29": {"tabs": {"balanced": [{"id": row["model"], "rank": 1}]}}
+        }
+    }
+    expr = (
+        "(function () {"
+        f" data = {json.dumps(data_fix)};"
+        f" historyData = {json.dumps(history_fix)};"
+        ' mode = "zdr";'
+        ' qualityView = "unscored";'
+        ' current = "balanced";'
+        " render();"
+        " return els.tbody.children[0].children[1].textContent;"
+        "})()"
+    )
+    assert _run_node([SCRIPT_JS], expr) == ""
+
+
+def test_unscored_detail_does_not_use_a_ranked_filtered_stub():
+    expr = """
+    (function () {
+      data = {priorities_unscored: {balanced: [{model: "m/x"}]}};
+      catalogData = {
+        models: [],
+        filtered: [{id: "m/x", name: "stub", reasons: ["no quality"]}]
+      };
+      unscoredCatalogData = null;
+      mode = "zdr";
+      qualityView = "unscored";
+      var before = findCatalogEntry("m/x");
+      unscoredCatalogData = {models: [{id: "m/x", name: "real"}], filtered: []};
+      var after = findCatalogEntry("m/x");
+      return {before: before === null, after: after && after.name};
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == {"before": True, "after": "real"}
+
+
+def test_unscored_failure_notice_clears_when_leaving_the_view():
+    expr = """
+    (function () {
+      data = {priorities_unscored: {balanced: [{model: "m/x"}]}};
+      mode = "zdr";
+      qualityView = "unscored";
+      unscoredState.zdr = "failed";
+      renderStatus();
+      var failed = els.status.textContent;
+      setQualityView("ranked");
+      var cleared = els.status.hidden;
+      return {failed: failed, cleared: cleared};
+    })()
+    """
+    out = _run_node([SCRIPT_JS], expr)
+    assert "catalog-unscored fetch failed" in out["failed"]
+    assert out["cleared"] is True
+
+
+def test_empty_unscored_priority_shows_a_message():
+    row = dict(SIMPLE_VIEW_ROW)
+    row.update({"quality_index": None, "quality_effort": None})
+    data_fix = {
+        "priorities": {"balanced": []},
+        "priorities_unscored": {"balanced": [row], "quality": []},
+        "schedules": [],
+    }
+    expr = (
+        "(function () {"
+        f" data = {json.dumps(data_fix)};"
+        ' mode = "zdr";'
+        ' qualityView = "unscored";'
+        ' current = "quality";'
+        " render();"
+        " return els.tbody.children[0].children[0].textContent;"
+        "})()"
+    )
+    assert "No unscored models for this view." in _run_node([SCRIPT_JS], expr)
+
+
+def test_index_has_the_quality_switch():
+    html = SITE_HTML.read_text(encoding="utf-8")
+    assert 'id="quality-unscored-input"' in html
+    assert 'id="quality-label-ranked"' in html
+    assert 'id="quality-label-unscored"' in html
 
 
 def test_render_all_mode_uses_nonzdr_rows():

@@ -270,21 +270,31 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
     scripts = [Path(cmd[1]).name for cmd in calls]
     assert scripts == [
         "model_compare.py",  # --catalog (first: primes the shared caches)
+        "model_compare.py",  # --catalog --allow-unscored (detail only)
+        "build_site_data.py",  # --validate-catalog catalog-unscored.json
         "model_compare.py",  # --best
         "model_compare.py",  # balanced --json --top 20
         "model_compare.py",  # price --json --top 20
         "model_compare.py",  # quality --json --top 20
+        "model_compare.py",  # balanced --json --only-unscored
+        "model_compare.py",  # price --json --only-unscored
+        "model_compare.py",  # quality --json --only-unscored
         "generate_highlights.py",
         "build_litellm_artifacts.py",
         "model_compare.py",  # --catalog --no-zdr (All providers detail)
+        "model_compare.py",  # --catalog --no-zdr --allow-unscored
         "build_site_data.py",  # --validate-catalog catalog-nonzdr.json
+        "build_site_data.py",  # --validate-catalog catalog-unscored-nonzdr.json
         "model_compare.py",  # balanced --no-zdr (All providers rows)
         "model_compare.py",  # price --no-zdr
         "model_compare.py",  # quality --no-zdr
+        "model_compare.py",  # balanced --no-zdr --only-unscored
+        "model_compare.py",  # price --no-zdr --only-unscored
+        "model_compare.py",  # quality --no-zdr --only-unscored
         "build_site_data.py",  # the data.json build
     ]
     assert "--catalog" in calls[0]
-    assert "--best" in calls[1]
+    assert "--best" in calls[3]
     best_cmd = next(cmd for cmd in calls if "--best" in cmd)
     assert not any(a == "--priority" for a in best_cmd)
     catalog_calls = [
@@ -292,22 +302,33 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         for cmd in calls
         if Path(cmd[1]).name == "model_compare.py" and "--catalog" in cmd
     ]
-    assert len(catalog_calls) == 2
-    assert sum(1 for cmd in catalog_calls if "--no-zdr" in cmd) == 1
+    assert len(catalog_calls) == 4
+    assert sum(1 for cmd in catalog_calls if "--no-zdr" in cmd) == 2
+    assert sum(1 for cmd in catalog_calls if "--allow-unscored" in cmd) == 2
     json_calls = [cmd for cmd in calls if "--json" in cmd]
     assert [
         json_calls[i][json_calls[i].index("--priority") + 1]
         for i in range(len(json_calls))
-    ] == ["balanced", "price", "quality"] * 2
+    ] == ["balanced", "balanced", "price", "price", "quality", "quality"] * 2
     assert (out / "best.txt").read_text().strip() == "openrouter/z-ai/glm-5.3-flash"
     # Every ranking run must agree on the safety-retention mode: --best off one
     # setting and the tables off another lets best.txt name an unranked model.
     model_compare_calls = [
         cmd for cmd in calls if Path(cmd[1]).name == "model_compare.py"
     ]
-    assert len(model_compare_calls) == 9
+    assert len(model_compare_calls) == 17
     for cmd in model_compare_calls:
         assert cmd[cmd.index("--safety-retention") + 1] == "google"
+    for cmd in json_calls:
+        assert cmd[cmd.index("--top") + 1] == "20"
+        if "--only-unscored" in cmd:
+            assert "--allow-unscored" not in cmd
+        else:
+            assert "--allow-unscored" not in cmd
+            assert "--only-unscored" not in cmd
+    best_call = next(cmd for cmd in model_compare_calls if "--best" in cmd)
+    assert "--allow-unscored" not in best_call
+    assert "--only-unscored" not in best_call
     assert (out / "index.html").is_file()
     assert (out / "style.css").is_file()
     assert (out / "app.js").is_file()
@@ -331,9 +352,15 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         assert "--zdr-facts" in cmd, cmd
 
     validate_cmds = [cmd for cmd in calls if "--validate-catalog" in cmd]
-    assert len(validate_cmds) == 1
-    validated = validate_cmds[0][validate_cmds[0].index("--validate-catalog") + 1]
-    assert Path(validated).name == "catalog-nonzdr.json"
+    assert len(validate_cmds) == 3
+    validated = {
+        Path(cmd[cmd.index("--validate-catalog") + 1]).name for cmd in validate_cmds
+    }
+    assert validated == {
+        "catalog-unscored.json",
+        "catalog-nonzdr.json",
+        "catalog-unscored-nonzdr.json",
+    }
     bsd_cmd = next(
         cmd
         for cmd in calls
@@ -369,9 +396,28 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         "price",
         "quality",
     ]
+    unscored_values = [
+        tail[i + 1] for i, arg in enumerate(tail) if arg == "--unscored-priority"
+    ]
+    nonzdr_unscored_values = [
+        tail[i + 1] for i, arg in enumerate(tail) if arg == "--nonzdr-unscored-priority"
+    ]
+    assert [p.split("=", 1)[0] for p in unscored_values] == [
+        "balanced",
+        "price",
+        "quality",
+    ]
+    assert [p.split("=", 1)[0] for p in nonzdr_unscored_values] == [
+        "balanced",
+        "price",
+        "quality",
+    ]
     assert all(
         Path(p.split("=", 1)[1]).parent == gh_paths[0].parent
-        for p in priority_values + nonzdr_values
+        for p in priority_values
+        + nonzdr_values
+        + unscored_values
+        + nonzdr_unscored_values
     )
 
 
@@ -765,6 +811,32 @@ def test_endpoint_drop_rate_gate_accepts_the_live_capability_drops(tmp_path):
     path = tmp_path / "catalog.json"
     path.write_text(json.dumps(_pool_catalog(candidates=56, no_baseline=31)))
     publish.check_endpoint_drops(path)
+
+
+def test_endpoint_drop_rate_gate_counts_post_stage_no_quality(tmp_path):
+    # Six fetch drops among 90 scored survivors plus 30 no-quality drops is
+    # 6/126 = 4.76%, under the 5% limit; omitting no-quality would read 6/96
+    # and fail.
+    path = tmp_path / "catalog.json"
+    path.write_text(
+        json.dumps(
+            _pool_catalog(
+                candidates=90,
+                fetch_failed=6,
+                extra_dropped={"no quality": 30},
+            )
+        )
+    )
+    publish.check_endpoint_drops(path)
+
+
+def test_nonzdr_drop_gate_counts_post_stage_no_quality(tmp_path):
+    doc = _nonzdr_catalog(20, no_baseline=30, **{"no quality": 50})
+    path = tmp_path / "catalog-nonzdr.json"
+    path.write_text(json.dumps(doc))
+    # 30/100 = 30%, under the 50% wipe gate; omitting no-quality would read
+    # 30/50 and fail.
+    publish.check_nonzdr_catalog(path)
 
 
 def test_endpoint_drop_rate_gate_fails_on_fetch_churn(tmp_path):
