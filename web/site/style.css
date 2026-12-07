@@ -12,6 +12,15 @@
         --muted: #988f81;
         --btn-bg: #262a2b;
         --btn-border: var(--muted);
+        /* Borderless pill behind both mode switches. The first value is the
+           fallback for browsers without color-mix; the second tracks the
+           theme's button and text colours. */
+        --switch-quiet-bg: #373b3c;
+        --switch-quiet-bg: color-mix(
+          in srgb,
+          var(--btn-bg) 91%,
+          var(--text)
+        );
         --thead-border: var(--muted);
         /* Site tab bar: one border colour everywhere, the tabs carry the
            only different background. */
@@ -40,6 +49,12 @@
           --prose: #4a453e;
           --muted: #686056;
           --btn-bg: #e9e4d8;
+          --switch-quiet-bg: #d9d4c8;
+          --switch-quiet-bg: color-mix(
+            in srgb,
+            var(--btn-bg) 91%,
+            var(--text)
+          );
           --row-border: #d5cfc3;
           --status: #b03a2a;
           --up: #2e7d4f;
@@ -722,16 +737,28 @@
         font: inherit;
       }
 
-/* Retention view switch (ZDR view / All providers) and quote badges. */
+/* Retention view switch (ZDR view / All providers), the QUAL-ranked / All
+   switch, and quote badges. Both switches are borderless pills; the whole
+   pill is a label, so clicking anywhere toggles the slider. */
 .mode-switch {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  margin-left: 0.4rem;
+  gap: 0.5rem;
+  margin-left: 0;
+  padding: 0.18rem 0.68rem;
+  border-radius: 999px;
+  background: var(--switch-quiet-bg);
   font-size: 0.85rem;
+  cursor: pointer;
 }
 .mode-switch[hidden] {
   display: none;
+}
+#mode-switch {
+  margin-left: 1.25rem;
+}
+#quality-switch {
+  margin-left: 0.4rem;
 }
 .mode-label {
   color: var(--muted);
@@ -761,7 +788,7 @@
   position: absolute;
   cursor: pointer;
   inset: 0;
-  background-color: var(--btn-bg);
+  background-color: var(--bg);
   transition: background-color 0.2s;
 }
 .slider:before {
@@ -776,7 +803,7 @@
   transition: transform 0.2s;
 }
 .switch input:checked + .slider {
-  background-color: var(--btn-bg);
+  background-color: var(--bg);
 }
 .switch input:focus-visible + .slider {
   box-shadow: 0 0 0 2px var(--btn-border);

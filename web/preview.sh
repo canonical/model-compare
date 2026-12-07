@@ -119,6 +119,8 @@ elif command -v curl >/dev/null &&
 	curl -fsSL --max-time 10 "$LIVE_URL/history.json" -o "$PREVIEW_DIR/history.json" 2>/dev/null || true
 	curl -fsSL --max-time 15 "$LIVE_URL/catalog.json" -o "$PREVIEW_DIR/catalog.json" 2>/dev/null || true
 	curl -fsSL --max-time 15 "$LIVE_URL/catalog-nonzdr.json" -o "$PREVIEW_DIR/catalog-nonzdr.json" 2>/dev/null || true
+	curl -fsSL --max-time 15 "$LIVE_URL/catalog-unscored.json" -o "$PREVIEW_DIR/catalog-unscored.json" 2>/dev/null || true
+	curl -fsSL --max-time 15 "$LIVE_URL/catalog-unscored-nonzdr.json" -o "$PREVIEW_DIR/catalog-unscored-nonzdr.json" 2>/dev/null || true
 	echo "using live data from $LIVE_URL"
 else
 	echo "live data unavailable; using synthetic placeholder data" >&2
@@ -185,8 +187,23 @@ rows = [
     row("tencent/hy3", 40.1, 0.132, 0.528, 0, 262144, 7, 0.579),
     row("moonshotai/kimi-k2.5", 39.0, 0.6, 2.5, 0, 256000, 41, 0.568),
 ]
+# One unmeasured row makes the QUAL-ranked / All switch previewable. Keep it
+# out of `rows`: the quality sort below reads quality_index as a number.
+unscored = row("acme/unscored-preview", None, 0.02, 0.08, 0, 1048576, 15, 0.5)
+unscored.update(
+    {
+        "quality_source": None,
+        "quality_as_of": None,
+        "quality_effort": None,
+        "default_effort": None,
+        "preferred_effort": None,
+        "effort_basis": None,
+        "highest_supported": None,
+    }
+)
+all_rows = rows + [unscored]
 data = {
-    "schema_version": 4,
+    "schema_version": 5,
     "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     "best": "openrouter/google/gemini-2.5-pro",
     "priorities": {
@@ -194,10 +211,19 @@ data = {
         "price": sorted(rows, key=lambda r: (r["input_usd_per_m"], -r["score"])),
         "quality": sorted(rows, key=lambda r: -r["quality_index"]),
     },
+    "priorities_all": {
+        "balanced": all_rows,
+        "price": sorted(rows, key=lambda r: (r["input_usd_per_m"], -r["score"]))
+        + [unscored],
+        "quality": sorted(rows, key=lambda r: -r["quality_index"]) + [unscored],
+    },
     # The synthetic fallback has no non-ZDR catalog, so leave this empty:
-    # the site hides the All switch rather than offering a dead toggle.
+    # the site hides the non-ZDR rows rather than offering a dead toggle.
     "priorities_nonzdr": {"balanced": [], "price": [], "quality": []},
-    # v4 shape: build_data always emits the key (empty without a catalog)
+    "priorities_nonzdr_all": {"balanced": [], "price": [], "quality": []},
+    # v5 shape: build_data always emits the key (empty without a catalog).
+    # The detail catalogs are intentionally not synthesized; expanding a row
+    # in this fallback shows the documented unavailable notice.
     "schedules": [],
 }
 with open(sys.argv[1], "w") as fh:

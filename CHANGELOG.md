@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-07
+
+### Added
+
+- Tool version is `model-compare 0.8.0`.
+- The site's QUAL-ranked/All switch ranks scored and unscored models in one
+  order. Both mode switches are borderless pills, and clicking anywhere on a
+  pill toggles it.
+
+### Changed
+
+- `data.json` moves to schema 5. `priorities_all` and
+  `priorities_nonzdr_all` replace the unscored blocks; the ranked `priorities`
+  mapping keeps its meaning.
+- Publish replaces the six `--only-unscored` runs with `--allow-unscored`
+  runs. The `catalog-unscored.json` / `catalog-unscored-nonzdr.json` detail
+  artifacts keep their names and now serve the All view.
+
 ## [0.7.16] - 2026-12-06
 
 ### Added

@@ -526,8 +526,8 @@ The site publishes four catalogs of the same schema, all validated by
 `web/build_site_data.py`: `catalog.json` from the default ZDR run,
 `catalog-nonzdr.json` from `--catalog --no-zdr --zdr-facts`, and
 `catalog-unscored.json` / `catalog-unscored-nonzdr.json` as detail-only
-artifacts for the Ranked/Unscored switch. The detail catalogs never feed the
-ranked priorities or history. `--zdr-facts` is
+all-model artifacts for the QUAL-ranked/All switch. The detail catalogs never
+feed the ranked priorities or history. `--zdr-facts` is
 an internal flag: it fetches the ZDR policy only to annotate each quote with
 `zdr_status` (`strict`, `safety-retention`, `listed-unknown`, `not-listed`, or
 `null` when no policy was available) and never gates a quote. The field is
@@ -535,19 +535,19 @@ additive on catalog entries and on `--json` rows, so the catalog stays schema
 6. `--no-zdr` without `--zdr-facts` keeps its old behaviour: no ZDR fetch,
 null facts, no badges.
 
-`data.json` is v4: `priorities` carries the ZDR ranked rows and the additive
+`data.json` is v5: `priorities` carries the ZDR ranked rows and the additive
 `priorities_nonzdr` block carries the All-providers ranked rows. The additive
-`priorities_unscored` and `priorities_nonzdr_unscored` blocks carry only
-quality-null rows for the site's Ranked/Unscored switch; an empty block hides
-the switch, and the ranked `priorities` mapping remains the downstream
-contract. Every row carries `zdr_status`; the site shows `SR` in both views and `ZDR` only in All providers
+`priorities_all` and `priorities_nonzdr_all` blocks carry the producer's
+combined scored-plus-unscored order for the site's QUAL-ranked/All switch; an
+empty block hides the switch, and the ranked `priorities` mapping remains the
+downstream contract. Every row carries `zdr_status`; the site shows `SR` in both views and `ZDR` only in All providers
 (in the ZDR view the badge would be redundant). The retired `ZDR*`/`SR*`
 base-inference badge is not part of this contract: the backend's ZDR match is
 exact, so only the quoted endpoint's own listing decides the badge. A missing
 badge means the endpoint is not listed, its retention flag is unknown, or the
 build had no policy data.
 
-The All-providers catalog and the unscored detail catalogs are fetched lazily
+The All-providers catalog and the all-model detail catalogs are fetched lazily
 on first use; provider detail loads with them. `best.txt`, history, highlights,
 deals and the LiteLLM artifacts remain ZDR-canonical. The publish gate is split: endpoint fetch
 failures must stay at or under 5% of the entered pool, and semantic endpoint
@@ -636,13 +636,14 @@ catalog — feeds internal Canonical tooling: tokens.canonical.com (the
 `canonical/agent-provisioner` backend) fetches `data.json` daily and reads
 only its `priorities` mapping (rows with a string `model` id, optional
 `quality_index`, optional `discount`), and pins its schema. `data.json` is
-now v4: `priorities` keeps the existing row shape and meaning (the
+now v5: `priorities` keeps the existing row shape and meaning (the
 `quality_index` semantics described below), while `priorities_nonzdr`,
-`priorities_unscored`, `priorities_nonzdr_unscored`, the
-`baseline_precision` row key, and `zdr_status` are additive. Its `ARTIFACT_SCHEMA_VERSION` pin (1 today; issue
-#21 tracks the in-flight bump to 2) needs to reach 4 in the same window,
-tracked in `canonical/agent-provisioner#638`; the backend fails closed until
-then and keeps its previous snapshot. The
+`priorities_all`, `priorities_nonzdr_all`, the `baseline_precision` row key,
+and `zdr_status` are additive. Its `ARTIFACT_SCHEMA_VERSION` pin is 3 today,
+so it is already behind schema 4; this release requires it to reach 5 in the
+same window, tracked in the `canonical/agent-provisioner` work for the
+model-compare data contract. The backend fails closed until then and keeps its
+previous snapshot. The
 catalog's strict consumer is the [model-compare OpenCode
 plugin](https://www.npmjs.com/package/model-compare-opencode-plugin). The
 2026-10-20 downstream investigation (re-verified against npm 0.1.3 on
@@ -960,7 +961,7 @@ pool-accounting invariant (`sum(dropped) + candidates == listed`, enforced by
 `web/build_site_data.py`) and the publish drop-rate gate below, which read
 `pool.dropped`, break if a reason is produced but not registered.
 
-Version gates: catalog `schema_version` 6, `data.json` 4, and
+Version gates: catalog `schema_version` 6, `data.json` 5, and
 `history.json` 7 — each a strict identity check accepting exactly that value
 and rejecting anything else. The catalog producer in `model_compare.py` and
 its reader gate (`CATALOG_QUALITY_SCHEMA_VERSION`, derived from the producer)
@@ -968,12 +969,11 @@ use v6; the web catalog validator in `web/build_site_data.py` also requires
 v6. The `max_output_tokens`, `input_modalities`, cache-rate and endpoint
 `max_completion_tokens` fields are additive, so v6 stays 6; the validator
 checks them only when present so pre-change catalogs still load.
-`data.json` is at schema 4: `priorities_nonzdr`, `priorities_unscored`,
-`priorities_nonzdr_unscored`, the per-row `baseline_precision`, and the
-per-row `zdr_status` are additive, but
-the document version moved with the site's All-providers contract; existing
-`priorities` rows keep their meaning. Downstream consumers
-that pin the document version must accept 4. `highlights.json` stays at
+`data.json` is at schema 5: `priorities_nonzdr`, `priorities_all`,
+`priorities_nonzdr_all`, the per-row `baseline_precision`, and the
+per-row `zdr_status` are additive, but the document version moved with the
+site's QUAL-ranked/All contract; existing `priorities` rows keep their
+meaning. Downstream consumers that pin the document version must accept 5. `highlights.json` stays at
 schema 1.
 The v5 cutover moved the catalog, data and history gates together: `quality`
 changed to the selected/default-effort meaning, `data.json` gained the
@@ -987,8 +987,8 @@ opt-in Flex tier to the standard tier, a definitional change rather than a
 market move, so the diff starts clean instead of reporting ~35 false price
 rises. The history v7 cutover follows the unlabeled-quality promotion: models
 that previously had no quality record now carry an AA index, so their scores
-and ranks change; the catalog stays 6 and `data.json` stays 4 because neither
-shape changed. For backward compatibility,
+and ranks change; the catalog stayed 6 and `data.json` stayed 4 at that
+cutover because neither shape changed. For backward compatibility,
 `merge_history` treats a prior document without `schema_version` as current;
 only an explicit version mismatch triggers the reset. `web/build_site_data.py` hosts
 the catalog, `data.json` and history gates; `web/publish.py` pins

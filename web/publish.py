@@ -48,12 +48,13 @@ PRIORITIES = ("balanced", "price", "quality")
 # allows Safety Retention for Google's models only, so the published tables
 # use the same rule; see model_compare.py --safety-retention.
 MODEL_COMPARE_FILTER_ARGS = ["--safety-retention", "google"]
-# Detail catalogs for the site's Unscored view stay separate from the ranked
-# catalog contract; they include scored and unscored models only so the site
-# can show endpoint details for an unscored row.
+# Detail catalogs for the site's All view stay separate from the ranked
+# catalog contract; they include every model so the site can show endpoint
+# details for a scored or unscored row.
 MODEL_COMPARE_DETAIL_ARGS = [*MODEL_COMPARE_FILTER_ARGS, "--allow-unscored"]
-# Unscored rows are ranked in their own pool, never mixed with scored rows.
-MODEL_COMPARE_UNSCORED_ARGS = [*MODEL_COMPARE_FILTER_ARGS, "--only-unscored"]
+# The All view ranks scored and unscored models together; the producer gives
+# unscored models a zero quality score.
+MODEL_COMPARE_ALL_ARGS = [*MODEL_COMPARE_FILTER_ARGS, "--allow-unscored"]
 # The project's own domain, not canonical.github.io: that host 301-redirects
 # to plaintext http://model-compare.dev, and the previous-artifact fetch must
 # never follow an HTTPS downgrade. See _HTTPSOnlyRedirectHandler.
@@ -326,13 +327,13 @@ def check_stamps(output_dir: Path) -> dict:
     # .get: fail closed with the clean RuntimeError below even if the
     # required tuple above ever stops listing schema_version.
     version = data.get("schema_version")
-    # Strict identity: True and 3.0 compare equal to 3 but are not v3.
-    if type(version) is not int or version != 4:
+    # Strict identity: True and 5.0 compare equal to 5 but are not v5.
+    if type(version) is not int or version != 5:
         # publish imports nothing from build_site_data (subprocess-only by
         # design); the expected data.json version is pinned here, like the
         # opencode id prefix in check_best.
         raise RuntimeError(
-            f"publish: data.json schema_version must be 4, got {version!r}"
+            f"publish: data.json schema_version must be 5, got {version!r}"
         )
     history = _load_artifact(output_dir / "history.json", ("updated_at", "snapshots"))
     stamp = catalog["generated_at"]
@@ -863,9 +864,9 @@ def build_site(output_dir: Path) -> None:
                     "--json",
                     "--top",
                     "20",
-                    *MODEL_COMPARE_UNSCORED_ARGS,
+                    *MODEL_COMPARE_ALL_ARGS,
                 ],
-                out=scratch / f"unscored-{priority}.json",
+                out=scratch / f"all-{priority}.json",
                 env=build_env,
             )
 
@@ -945,12 +946,12 @@ def build_site(output_dir: Path) -> None:
                 shutil.copyfile(source, scratch / name)
 
         priority_args: list[str] = []
-        unscored_args: list[str] = []
+        all_args: list[str] = []
         for p in PRIORITIES:
             priority_args += ["--priority", f"{p}={scratch / f'{p}.json'}"]
-            unscored_args += [
-                "--unscored-priority",
-                f"{p}={scratch / f'unscored-{p}.json'}",
+            all_args += [
+                "--all-priority",
+                f"{p}={scratch / f'all-{p}.json'}",
             ]
 
         # All-providers catalog first, then its rows: both share the endpoint
@@ -982,7 +983,7 @@ def build_site(output_dir: Path) -> None:
         )
         check_nonzdr_catalog(nonzdr_catalog)
         nonzdr_args: list[str] = []
-        nonzdr_unscored_args: list[str] = []
+        nonzdr_all_args: list[str] = []
         for p in PRIORITIES:
             rows_path = scratch / f"{p}-nonzdr.json"
             run_pool_json(
@@ -1001,7 +1002,7 @@ def build_site(output_dir: Path) -> None:
                 env=build_env,
             )
             nonzdr_args += ["--nonzdr-priority", f"{p}={rows_path}"]
-            unscored_path = scratch / f"unscored-{p}-nonzdr.json"
+            all_path = scratch / f"all-{p}-nonzdr.json"
             run_pool_json(
                 model_compare,
                 [
@@ -1012,14 +1013,14 @@ def build_site(output_dir: Path) -> None:
                     "20",
                     "--no-zdr",
                     "--zdr-facts",
-                    *MODEL_COMPARE_UNSCORED_ARGS,
+                    *MODEL_COMPARE_ALL_ARGS,
                 ],
-                unscored_path,
+                all_path,
                 env=build_env,
             )
-            nonzdr_unscored_args += [
-                "--nonzdr-unscored-priority",
-                f"{p}={unscored_path}",
+            nonzdr_all_args += [
+                "--nonzdr-all-priority",
+                f"{p}={all_path}",
             ]
 
         run_script(
@@ -1041,8 +1042,8 @@ def build_site(output_dir: Path) -> None:
                 revision,
                 *priority_args,
                 *nonzdr_args,
-                *unscored_args,
-                *nonzdr_unscored_args,
+                *all_args,
+                *nonzdr_all_args,
             ],
         )
 
