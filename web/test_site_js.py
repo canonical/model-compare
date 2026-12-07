@@ -235,8 +235,8 @@ def test_site_references_the_external_assets():
     # links them, and its CSP allows same-origin assets but no inline
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
-    assert '<link rel="stylesheet" href="style.css?v=0.8.0-11" />' in html
-    assert '<script src="app.js?v=0.8.0-13" defer></script>' in html
+    assert '<link rel="stylesheet" href="style.css?v=0.8.0-12" />' in html
+    assert '<script src="app.js?v=0.8.0-14" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -1908,7 +1908,11 @@ def test_fmt_effort_and_depth_tooltip_for_unlabeled_aa():
 def test_render_unlabeled_row_expert_simple_and_degraded():
     row = dict(SIMPLE_VIEW_ROW)
     row.update({"quality_index": None, "quality_effort": None, "default_effort": "max"})
-    data_fix = {"priorities": {"balanced": [row]}, "schedules": []}
+    data_fix = {
+        "priorities": {"balanced": []},
+        "priorities_all": {"balanced": [row]},
+        "schedules": [],
+    }
     catalog_fix = {
         "models": [
             {
@@ -1931,15 +1935,15 @@ def test_render_unlabeled_row_expert_simple_and_degraded():
     out = run_js(
         "(function () {"
         f" data = {json.dumps(data_fix)};"
-        ' qualityView = "unscored";'
-        " catalogData = null;"
+        ' qualityView = "all";'
+        " allCatalogData = null;"
         ' view = "expert"; render();'
         " var degExp = els.tbody.children[0];"
         " els.tbody.children = [];"
         ' view = "simple"; render();'
         " var degSim = els.tbody.children[0];"
         " els.tbody.children = [];"
-        f" catalogData = {json.dumps(catalog_fix)};"
+        f" allCatalogData = {json.dumps(catalog_fix)};"
         ' view = "expert"; render();'
         " var exp = els.tbody.children[0];"
         " els.tbody.children = [];"
@@ -2587,7 +2591,9 @@ def test_consent_reentry_keeps_the_original_focus_trigger():
         "  dlg.hidden = true;"
         "  simple.focus();"
         "  simple.dispatchEvent('click');"
-        "  document.getElementById('mode-label-all').dispatchEvent('click');"
+        "  var modeInput = document.getElementById('mode-all-input');"
+        "  modeInput.checked = true;"
+        "  modeInput.dispatchEvent('change');"
         "  document.getElementById('cookie-ok').dispatchEvent('click');"
         "  return document.activeElement === simple;"
         "})()"
@@ -2917,7 +2923,7 @@ def test_plugin_lightbox_ignores_modified_clicks_and_closes_on_backdrop():
 def test_every_page_has_the_tight_csp():
     for name in PAGE_FILES:
         html = (SITE_DIR / name).read_text()
-        assert '<link rel="stylesheet" href="style.css?v=0.8.0-11" />' in html, name
+        assert '<link rel="stylesheet" href="style.css?v=0.8.0-12" />' in html, name
         assert "Content-Security-Policy" in html, name
         assert "default-src 'none'" in html, name
         assert "unsafe-inline" not in html, name
@@ -2936,7 +2942,7 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-13" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-14" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index
@@ -2956,11 +2962,18 @@ MODE_ROW = dict(
 )
 
 
-def test_rows_for_filters_ranked_and_unscored():
+def test_rows_for_filters_ranked_and_all():
     expr = """
     (function () {
       data = {
         priorities: {
+          balanced: [
+            {id: "ranked", quality_index: 50},
+            {id: "unscored", quality_index: null},
+            {id: "missing"}
+          ]
+        },
+        priorities_all: {
           balanced: [
             {id: "ranked", quality_index: 50},
             {id: "unscored", quality_index: null},
@@ -2971,39 +2984,64 @@ def test_rows_for_filters_ranked_and_unscored():
       mode = "zdr";
       qualityView = "ranked";
       var ranked = rowsFor("balanced").map(function (row) { return row.id; });
-      qualityView = "unscored";
-      var unscored = rowsFor("balanced").map(function (row) { return row.id; });
-      return {ranked: ranked, unscored: unscored};
+      qualityView = "all";
+      var all = rowsFor("balanced").map(function (row) { return row.id; });
+      return {
+        ranked: ranked,
+        all: all,
+        available: qualityAllAvailable()
+      };
     })()
     """
     assert _run_node([SCRIPT_JS], expr) == {
         "ranked": ["ranked", "missing"],
-        "unscored": ["unscored"],
+        "all": ["ranked", "unscored", "missing"],
+        "available": True,
     }
 
 
-def test_rows_for_uses_the_additive_unscored_block():
+def test_rows_for_uses_the_additive_all_block():
     expr = """
     (function () {
       data = {
         priorities: {balanced: [{id: "ranked", quality_index: 50}]},
-        priorities_unscored: {balanced: [{id: "unscored", quality_index: null}]}
+        priorities_all: {
+          balanced: [
+            {id: "ranked", quality_index: 50},
+            {id: "unscored", quality_index: null}
+          ]
+        }
       };
       mode = "zdr";
-      qualityView = "unscored";
+      qualityView = "all";
       return rowsFor("balanced").map(function (row) { return row.id; });
     })()
     """
-    assert _run_node([SCRIPT_JS], expr) == ["unscored"]
+    assert _run_node([SCRIPT_JS], expr) == ["ranked", "unscored"]
 
 
-def test_unscored_view_blanks_the_seven_day_movement():
+def test_quality_all_uses_the_nonzdr_all_block():
+    expr = """
+    (function () {
+      data = {
+        priorities_all: {balanced: [{id: "zdr", quality_index: 50}]},
+        priorities_nonzdr_all: {balanced: [{id: "nonzdr", quality_index: null}]}
+      };
+      mode = "all";
+      qualityView = "all";
+      return rowsFor("balanced").map(function (row) { return row.id; });
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == ["nonzdr"]
+
+
+def test_all_view_blanks_the_seven_day_movement():
     row = dict(SIMPLE_VIEW_ROW)
     row.update({"quality_index": None, "quality_effort": None})
     data_fix = {
         "generated_at": "2026-12-06T00:00:00Z",
         "priorities": {"balanced": []},
-        "priorities_unscored": {"balanced": [row]},
+        "priorities_all": {"balanced": [row]},
         "schedules": [],
     }
     history_fix = {
@@ -3016,7 +3054,7 @@ def test_unscored_view_blanks_the_seven_day_movement():
         f" data = {json.dumps(data_fix)};"
         f" historyData = {json.dumps(history_fix)};"
         ' mode = "zdr";'
-        ' qualityView = "unscored";'
+        ' qualityView = "all";'
         ' current = "balanced";'
         " render();"
         " return els.tbody.children[0].children[1].textContent;"
@@ -3025,19 +3063,19 @@ def test_unscored_view_blanks_the_seven_day_movement():
     assert _run_node([SCRIPT_JS], expr) == ""
 
 
-def test_unscored_detail_does_not_use_a_ranked_filtered_stub():
+def test_all_detail_does_not_use_a_ranked_filtered_stub():
     expr = """
     (function () {
-      data = {priorities_unscored: {balanced: [{model: "m/x"}]}};
+      data = {priorities_all: {balanced: [{model: "m/x"}]}};
       catalogData = {
         models: [],
         filtered: [{id: "m/x", name: "stub", reasons: ["no quality"]}]
       };
-      unscoredCatalogData = null;
+      allCatalogData = null;
       mode = "zdr";
-      qualityView = "unscored";
+      qualityView = "all";
       var before = findCatalogEntry("m/x");
-      unscoredCatalogData = {models: [{id: "m/x", name: "real"}], filtered: []};
+      allCatalogData = {models: [{id: "m/x", name: "real"}], filtered: []};
       var after = findCatalogEntry("m/x");
       return {before: before === null, after: after && after.name};
     })()
@@ -3045,13 +3083,13 @@ def test_unscored_detail_does_not_use_a_ranked_filtered_stub():
     assert _run_node([SCRIPT_JS], expr) == {"before": True, "after": "real"}
 
 
-def test_unscored_failure_notice_clears_when_leaving_the_view():
+def test_all_failure_notice_clears_when_leaving_the_view():
     expr = """
     (function () {
-      data = {priorities_unscored: {balanced: [{model: "m/x"}]}};
+      data = {priorities_all: {balanced: [{model: "m/x"}]}};
       mode = "zdr";
-      qualityView = "unscored";
-      unscoredState.zdr = "failed";
+      qualityView = "all";
+      allState.zdr = "failed";
       renderStatus();
       var failed = els.status.textContent;
       setQualityView("ranked");
@@ -3064,32 +3102,118 @@ def test_unscored_failure_notice_clears_when_leaving_the_view():
     assert out["cleared"] is True
 
 
-def test_empty_unscored_priority_shows_a_message():
+def test_empty_all_priority_shows_a_message():
     row = dict(SIMPLE_VIEW_ROW)
     row.update({"quality_index": None, "quality_effort": None})
     data_fix = {
         "priorities": {"balanced": []},
-        "priorities_unscored": {"balanced": [row], "quality": []},
+        "priorities_all": {"balanced": [row], "quality": []},
         "schedules": [],
     }
     expr = (
         "(function () {"
         f" data = {json.dumps(data_fix)};"
         ' mode = "zdr";'
-        ' qualityView = "unscored";'
+        ' qualityView = "all";'
         ' current = "quality";'
         " render();"
         " return els.tbody.children[0].children[0].textContent;"
         "})()"
     )
-    assert "No unscored models for this view." in _run_node([SCRIPT_JS], expr)
+    assert "No models for this view." in _run_node([SCRIPT_JS], expr)
+
+
+def test_quality_all_is_visible_when_the_all_block_has_an_unscored_row():
+    expr = """
+    (function () {
+      data = {
+        priorities_all: {
+          balanced: [
+            {id: "ranked", quality_index: 50},
+            {id: "unscored", quality_index: null}
+          ]
+        }
+      };
+      mode = "zdr";
+      qualityView = "ranked";
+      applyQuality();
+      return {
+        available: qualityAllAvailable(),
+        hidden: document.getElementById("quality-switch").hidden
+      };
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == {"available": True, "hidden": False}
+
+
+def test_quality_all_hides_when_the_all_block_is_absent():
+    expr = """
+    (function () {
+      data = {priorities: {balanced: [{id: "ranked", quality_index: 50}]}};
+      mode = "zdr";
+      qualityView = "ranked";
+      applyQuality();
+      return {
+        available: qualityAllAvailable(),
+        hidden: document.getElementById("quality-switch").hidden
+      };
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == {"available": False, "hidden": True}
+
+
+def test_quality_all_hides_when_the_all_block_has_only_scored_rows():
+    expr = """
+    (function () {
+      data = {
+        priorities_all: {balanced: [{id: "ranked", quality_index: 50}]}
+      };
+      mode = "zdr";
+      qualityView = "ranked";
+      applyQuality();
+      return {
+        available: qualityAllAvailable(),
+        hidden: document.getElementById("quality-switch").hidden
+      };
+    })()
+    """
+    assert _run_node([SCRIPT_JS], expr) == {"available": False, "hidden": True}
 
 
 def test_index_has_the_quality_switch():
     html = SITE_HTML.read_text(encoding="utf-8")
-    assert 'id="quality-unscored-input"' in html
-    assert 'id="quality-label-ranked"' in html
-    assert 'id="quality-label-unscored"' in html
+    assert 'id="quality-all-input"' in html
+    assert 'id="quality-label-qual"' in html
+    assert 'id="quality-label-all"' in html
+
+
+def test_app_js_has_no_old_quality_ids():
+    script = SCRIPT_JS.read_text(encoding="utf-8")
+    for old in (
+        "quality-unscored-input",
+        "quality-label-ranked",
+        "quality-label-unscored",
+    ):
+        assert old not in script
+
+
+def test_mode_switches_are_label_wrapped_pills():
+    html = SITE_HTML.read_text(encoding="utf-8")
+    assert '<label\n        id="mode-switch"' in html
+    assert '<label\n        id="quality-switch"' in html
+    assert html.count('<span class="switch">') == 2
+    assert '<label class="switch">' not in html
+    assert "Show unscored models" not in html
+    assert "blank in All-providers and Unscored" not in html
+
+
+def test_switch_pill_css_and_spacing():
+    css = SITE_CSS.read_text(encoding="utf-8")
+    assert "--switch-quiet-bg" in css
+    assert "background: var(--switch-quiet-bg)" in css
+    assert "#mode-switch {\n  margin-left: 1.25rem;\n}" in css
+    assert "#quality-switch {\n  margin-left: 0.4rem;\n}" in css
+    assert "background-color: var(--bg);" in css
 
 
 def test_render_all_mode_uses_nonzdr_rows():

@@ -70,24 +70,25 @@ def test_build_data_happy_path():
     assert "generated_at" in data
 
 
-def test_build_data_unscored_block_filters_ranked_rows():
+def test_build_data_all_block_keeps_scored_and_unscored_rows():
     ranked = make_row()
     unscored = make_row(model="acme/unscored", quality_index=None)
     rows = {"balanced": [ranked, unscored], "price": [ranked], "quality": [ranked]}
     data = bsd.build_data(
         "acme/model-a",
         make_priorities(),
-        unscored_priorities=rows,
+        all_priorities=rows,
     )
     assert data["priorities"]["balanced"][0]["model"] == "acme/model-a"
-    assert [row["model"] for row in data["priorities_unscored"]["balanced"]] == [
-        "acme/unscored"
+    assert [row["model"] for row in data["priorities_all"]["balanced"]] == [
+        "acme/model-a",
+        "acme/unscored",
     ]
-    assert "reasoning" not in data["priorities_unscored"]["balanced"][0]
-    assert data["priorities_unscored"]["price"] == []
+    assert "reasoning" not in data["priorities_all"]["balanced"][0]
+    assert data["priorities_all"]["price"] == [ranked]
 
 
-def test_build_data_unscored_block_is_independent_of_mixed_catalog_rankings():
+def test_build_data_all_block_is_independent_of_mixed_catalog_rankings():
     ranked = make_row()
     unscored = make_row(model="acme/unscored", quality_index=None)
     catalog = _ranked_catalog()
@@ -96,13 +97,16 @@ def test_build_data_unscored_block_is_independent_of_mixed_catalog_rankings():
         "acme/c",
         priorities,
         catalog=catalog,
-        unscored_priorities={
-            "balanced": [unscored],
-            "price": [unscored],
-            "quality": [unscored],
+        all_priorities={
+            "balanced": [unscored, ranked],
+            "price": [unscored, ranked],
+            "quality": [unscored, ranked],
         },
     )
-    assert data["priorities_unscored"]["balanced"][0]["model"] == "acme/unscored"
+    assert [row["model"] for row in data["priorities_all"]["balanced"]] == [
+        "acme/unscored",
+        "acme/model-a",
+    ]
     assert data["priorities"]["balanced"][0]["model"] == "acme/c"
 
 
@@ -129,12 +133,12 @@ def test_catalog_baseline_precision_validation():
         bsd.validate_catalog(catalog)
 
 
-def test_build_data_rejects_malformed_unscored_block():
+def test_build_data_rejects_malformed_all_block():
     with pytest.raises(ValueError):
         bsd.build_data(
             "acme/model-a",
             make_priorities(),
-            unscored_priorities={"balanced": 3, "price": [], "quality": []},
+            all_priorities={"balanced": 3, "price": [], "quality": []},
         )
 
 
@@ -2125,7 +2129,7 @@ def test_build_data_schedules_key():
 
 def test_build_data_emits_schema_version():
     data = bsd.build_data("openrouter/acme/model-a", make_priorities())
-    assert data["schema_version"] == 4
+    assert data["schema_version"] == 5
 
 
 def test_row_keys_optional_passthrough():
@@ -2427,7 +2431,7 @@ def test_rows_carry_new_keys_ordered_by_ranking():
             for model_id in scrambled
         ]
     data = bsd.build_data("acme/a", rows, catalog=catalog)
-    assert data["schema_version"] == 4
+    assert data["schema_version"] == 5
     for priority in bsd.PRIORITIES:
         for row, model_id in zip(
             data["priorities"][priority], catalog["rankings"][priority]
@@ -2493,7 +2497,7 @@ def test_data_v3_rows_require_depth_fields_and_drop_reasoning():
         quality_effort="high", default_effort="high", reasoning={"depths": []}
     )
     doc = bsd.build_data("acme/model-a", {p: [dict(row)] for p in bsd.PRIORITIES})
-    assert doc["schema_version"] == 4
+    assert doc["schema_version"] == 5
     assert "reasoning" not in doc["priorities"]["balanced"][0]
     assert doc["priorities"]["balanced"][0]["quality_effort"] == "high"
     assert doc["priorities"]["balanced"][0]["default_effort"] == "high"
@@ -2958,9 +2962,9 @@ def test_catalog_rejects_null_allow_safety_retention():
 # ---------------------------------------------------------------------------
 
 
-def test_data_schema_version_is_4():
-    assert bsd.DATA_SCHEMA_VERSION == 4
-    assert bsd.build_data("acme/model-a", make_priorities())["schema_version"] == 4
+def test_data_schema_version_is_5():
+    assert bsd.DATA_SCHEMA_VERSION == 5
+    assert bsd.build_data("acme/model-a", make_priorities())["schema_version"] == 5
 
 
 def test_build_data_priorities_nonzdr_defaults_empty():

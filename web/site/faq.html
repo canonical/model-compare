@@ -12,7 +12,7 @@
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png" />
     <link rel="apple-touch-icon" href="apple-touch-icon.png" />
-    <link rel="stylesheet" href="style.css?v=0.8.0-11" />
+    <link rel="stylesheet" href="style.css?v=0.8.0-12" />
   </head>
   <body>
     <h1>model-compare</h1>
@@ -226,8 +226,9 @@
             one other model in the table has a score, and can still rank on
             price, context, and age. If no model has any quality score, quality
             is left out of the ranking weights altogether, so the remaining
-            factors decide the order. The picks page defaults to Ranked; flip
-            the Ranked/Unscored switch to see unmeasured models separately.
+            factors decide the order. The picks page defaults to QUAL-ranked;
+            flip the QUAL-ranked/All switch to rank unmeasured models in the
+            same table with a zero quality score.
           </p>
         </div>
 
@@ -453,7 +454,7 @@
             The site rebuilds every three hours. History keeps up to ten daily
             snapshots and compares exactly seven days back, within the top 20
             only. The 7-DAY column is tracked for the ZDR ranked view; the
-            All-providers and Unscored views leave it blank. <code>new</code> means the model entered the top 20, not that it
+            All-providers and All views leave it blank. <code>new</code> means the model entered the top 20, not that it
             is new to OpenRouter. History starts blank for a week after a
             ranking-definition change.
           </p>

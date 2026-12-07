@@ -12,7 +12,7 @@
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png" />
     <link rel="apple-touch-icon" href="apple-touch-icon.png" />
-    <link rel="stylesheet" href="style.css?v=0.8.0-11" />
+    <link rel="stylesheet" href="style.css?v=0.8.0-12" />
   </head>
   <body>
     <h1>model-compare</h1>
@@ -36,31 +36,31 @@
         type="button"
         data-priority="balanced"
         class="active"
-        title="Rank by value for money. Weights: quality 40%, price 40%, context 10%, age 10%. The Unscored view omits quality."
+        title="Rank by value for money. Weights: quality 40%, price 40%, context 10%, age 10%. The All view gives unscored models a zero quality score."
       >
         balanced
       </button>
       <button
         type="button"
         data-priority="price"
-        title="Rank by the cheapest sensible pick. Weights: quality 20%, price 60%, context 10%, age 10%. The Unscored view omits quality."
+        title="Rank by the cheapest sensible pick. Weights: quality 20%, price 60%, context 10%, age 10%. The All view gives unscored models a zero quality score."
       >
         price
       </button>
       <button
         type="button"
         data-priority="quality"
-        title="Rank by capability first. Weights: quality 60%, price 20%, context 10%, age 10%. The Unscored view omits quality."
+        title="Rank by capability first. Weights: quality 60%, price 20%, context 10%, age 10%. The All view gives unscored models a zero quality score."
       >
         quality
       </button>
-      <span
+      <label
         id="mode-switch"
         class="mode-switch"
         title="ZDR: quotes from zero-data-retention endpoints (Safety Retention is allowed for Google-authored models and badged SR). All: the cheapest eligible endpoints regardless of retention; details load on first use."
       >
         <span class="mode-label active" id="mode-label-zdr">ZDR</span>
-        <label class="switch">
+        <span class="switch">
           <input
             type="checkbox"
             id="mode-all-input"
@@ -68,26 +68,26 @@
             aria-label="Show all providers (off: ZDR view)"
           />
           <span class="slider round"></span>
-        </label>
+        </span>
         <span class="mode-label" id="mode-label-all">All</span>
-      </span>
-      <span
+      </label>
+      <label
         id="quality-switch"
         class="mode-switch"
-        title="Ranked: models with an Artificial Analysis quality score. Unscored: models without one; they are hidden from the default ranking so they cannot skew it."
+        title="QUAL-ranked: models with an Artificial Analysis quality score. All: every eligible model in one ranking; unscored models take a zero quality score."
       >
-        <span class="mode-label active" id="quality-label-ranked">Ranked</span>
-        <label class="switch">
+        <span class="mode-label active" id="quality-label-qual">QUAL-ranked</span>
+        <span class="switch">
           <input
             type="checkbox"
-            id="quality-unscored-input"
+            id="quality-all-input"
             role="switch"
-            aria-label="Show unscored models"
+            aria-label="Show all models (off: QUAL-ranked view)"
           />
           <span class="slider round"></span>
-        </label>
-        <span class="mode-label" id="quality-label-unscored">Unscored</span>
-      </span>
+        </span>
+        <span class="mode-label" id="quality-label-all">All</span>
+      </label>
       <span id="generated-top" class="stamp" title="When this data was fetched (UTC)."></span>
       <button
         type="button"
@@ -114,7 +114,7 @@
       <thead>
         <tr>
           <th title="Ranking position">RANK</th>
-          <th title="Rank change in the last 7 days (tracked for the ZDR ranked view only; blank in All-providers and Unscored)">7-DAY</th>
+          <th title="Rank change in the last 7 days (tracked for the ZDR ranked view only; blank in All-providers and All)">7-DAY</th>
           <th title="Provider-qualified model id">MODEL</th>
           <th
             class="hide-simple"
@@ -264,6 +264,6 @@
       </div>
     </div>
 
-    <script src="app.js?v=0.8.0-13" defer></script>
+    <script src="app.js?v=0.8.0-14" defer></script>
   </body>
 </html>

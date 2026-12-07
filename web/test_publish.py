@@ -61,7 +61,7 @@ def _write_artifacts(out_dir, overrides=None, best_id="z-ai/glm-5.3-flash"):
     """
     docs = {
         "data.json": {
-            "schema_version": 4,
+            "schema_version": 5,
             "generated_at": STAMP,
             "source_revision": STUB_REV,
         },
@@ -276,9 +276,9 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         "model_compare.py",  # balanced --json --top 20
         "model_compare.py",  # price --json --top 20
         "model_compare.py",  # quality --json --top 20
-        "model_compare.py",  # balanced --json --only-unscored
-        "model_compare.py",  # price --json --only-unscored
-        "model_compare.py",  # quality --json --only-unscored
+        "model_compare.py",  # balanced --json --allow-unscored
+        "model_compare.py",  # price --json --allow-unscored
+        "model_compare.py",  # quality --json --allow-unscored
         "generate_highlights.py",
         "build_litellm_artifacts.py",
         "model_compare.py",  # --catalog --no-zdr (All providers detail)
@@ -288,9 +288,9 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         "model_compare.py",  # balanced --no-zdr (All providers rows)
         "model_compare.py",  # price --no-zdr
         "model_compare.py",  # quality --no-zdr
-        "model_compare.py",  # balanced --no-zdr --only-unscored
-        "model_compare.py",  # price --no-zdr --only-unscored
-        "model_compare.py",  # quality --no-zdr --only-unscored
+        "model_compare.py",  # balanced --no-zdr --allow-unscored
+        "model_compare.py",  # price --no-zdr --allow-unscored
+        "model_compare.py",  # quality --no-zdr --allow-unscored
         "build_site_data.py",  # the data.json build
     ]
     assert "--catalog" in calls[0]
@@ -321,11 +321,8 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         assert cmd[cmd.index("--safety-retention") + 1] == "google"
     for cmd in json_calls:
         assert cmd[cmd.index("--top") + 1] == "20"
-        if "--only-unscored" in cmd:
-            assert "--allow-unscored" not in cmd
-        else:
-            assert "--allow-unscored" not in cmd
-            assert "--only-unscored" not in cmd
+        assert "--only-unscored" not in cmd
+    assert sum(1 for cmd in json_calls if "--allow-unscored" in cmd) == 6
     best_call = next(cmd for cmd in model_compare_calls if "--best" in cmd)
     assert "--allow-unscored" not in best_call
     assert "--only-unscored" not in best_call
@@ -396,28 +393,23 @@ def test_build_site_pipeline_order_and_assembly(tmp_path, monkeypatch):
         "price",
         "quality",
     ]
-    unscored_values = [
-        tail[i + 1] for i, arg in enumerate(tail) if arg == "--unscored-priority"
+    all_values = [tail[i + 1] for i, arg in enumerate(tail) if arg == "--all-priority"]
+    nonzdr_all_values = [
+        tail[i + 1] for i, arg in enumerate(tail) if arg == "--nonzdr-all-priority"
     ]
-    nonzdr_unscored_values = [
-        tail[i + 1] for i, arg in enumerate(tail) if arg == "--nonzdr-unscored-priority"
-    ]
-    assert [p.split("=", 1)[0] for p in unscored_values] == [
+    assert [p.split("=", 1)[0] for p in all_values] == [
         "balanced",
         "price",
         "quality",
     ]
-    assert [p.split("=", 1)[0] for p in nonzdr_unscored_values] == [
+    assert [p.split("=", 1)[0] for p in nonzdr_all_values] == [
         "balanced",
         "price",
         "quality",
     ]
     assert all(
         Path(p.split("=", 1)[1]).parent == gh_paths[0].parent
-        for p in priority_values
-        + nonzdr_values
-        + unscored_values
-        + nonzdr_unscored_values
+        for p in priority_values + nonzdr_values + all_values + nonzdr_all_values
     )
 
 
@@ -638,7 +630,7 @@ def test_build_site_fails_when_expected_artifacts_missing(tmp_path, monkeypatch)
         (
             "data.json",
             {
-                "schema_version": 4,
+                "schema_version": 5,
                 "generated_at": "2026-09-27T06:00:00Z",
                 "source_revision": STUB_REV,
             },
@@ -683,7 +675,7 @@ def test_build_site_fails_on_malformed_artifact(tmp_path, monkeypatch, name):
             {"generated_at": STAMP, "source_revision": STUB_REV},
         ),  # missing only schema_version
         # missing only source_revision
-        ("data.json", {"schema_version": 4, "generated_at": STAMP}),
+        ("data.json", {"schema_version": 5, "generated_at": STAMP}),
         (
             "data.json",
             {"schema_version": 2, "generated_at": STAMP, "source_revision": STUB_REV},
@@ -720,7 +712,7 @@ def test_build_site_requires_data_json_schema_version(tmp_path, monkeypatch):
     # missing only schema_version must fail at load ("lacks"), not slip
     # through to a later check -- reverting the tuple to ("generated_at",)
     # must turn this red. The version VALUE (now 3) is pinned separately in
-    # test_data_json_version_pin_is_3.
+    # test_data_json_version_pin_is_5.
     overrides = {
         "data.json": json.dumps({"generated_at": STAMP, "source_revision": STUB_REV})
     }
@@ -737,17 +729,17 @@ def test_build_site_requires_data_json_source_revision(tmp_path, monkeypatch):
     # ("schema_version", "generated_at") must turn this red. _load_artifact
     # names every absent key at once, so the exact one-key message proves
     # the other two were present.
-    overrides = {"data.json": json.dumps({"schema_version": 4, "generated_at": STAMP})}
+    overrides = {"data.json": json.dumps({"schema_version": 5, "generated_at": STAMP})}
     monkeypatch.setattr(publish.subprocess, "run", _fake_run([], overrides=overrides))
     monkeypatch.setattr(publish, "fetch_prev", lambda url: None)
     with pytest.raises(RuntimeError, match="data.json lacks source_revision"):
         publish.build_site(tmp_path / "site")
 
 
-def test_data_json_version_pin_is_3(tmp_path, monkeypatch):
+def test_data_json_version_pin_is_5(tmp_path, monkeypatch):
     # publish imports nothing from build_site_data, so check_stamps pins the
     # expected data.json version itself: a stale v1 document must fail, the
-    # pinned v3 must pass.
+    # pinned v5 must pass.
     overrides = {
         "data.json": json.dumps(
             {"schema_version": 1, "generated_at": STAMP, "source_revision": STUB_REV}
@@ -755,9 +747,9 @@ def test_data_json_version_pin_is_3(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(publish.subprocess, "run", _fake_run([], overrides=overrides))
     monkeypatch.setattr(publish, "fetch_prev", lambda url: None)
-    with pytest.raises(RuntimeError, match="data.json schema_version must be 4, got 1"):
+    with pytest.raises(RuntimeError, match="data.json schema_version must be 5, got 1"):
         publish.build_site(tmp_path / "site")
-    # v3 passes: rerun with the happy-path fixtures (no v1 override).
+    # v5 passes: rerun with the happy-path fixtures (no v1 override).
     monkeypatch.setattr(publish.subprocess, "run", _fake_run([], overrides=None))
     publish.build_site(tmp_path / "site")
 
@@ -1110,7 +1102,7 @@ def test_faq_page_is_linked_from_the_index_footer_and_answers_routing():
     assert 'href="faq.html"' in index[nav_at : index.index("</nav>", nav_at)]
     assert 'href="how-to-use.html"' in index[nav_at : index.index("</nav>", nav_at)]
     # Same shell as the index page: shared stylesheet, same CSP posture.
-    assert 'href="style.css?v=0.8.0-11"' in faq
+    assert 'href="style.css?v=0.8.0-12"' in faq
     assert "Content-Security-Policy" in faq
     assert "default-src 'none'" in faq
     # Conceptual table questions are on FAQ (without unexplained CLI flags);

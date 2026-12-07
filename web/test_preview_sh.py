@@ -87,8 +87,24 @@ def test_preview_sh_serves_synthetic_fallback(tmp_path):
             "quality": [],
         }
         assert all(len(rows) == 20 for rows in data["priorities"].values())
-        assert data["schema_version"] == 4  # data.json is schema-versioned too
-        assert data["schedules"] == []  # every v4 data.json carries the key
+        assert all(len(rows) == 21 for rows in data["priorities_all"].values())
+        assert data["priorities_nonzdr_all"] == {
+            "balanced": [],
+            "price": [],
+            "quality": [],
+        }
+        assert data["schema_version"] == 5  # data.json is schema-versioned too
+        assert data["schedules"] == []  # every v5 data.json carries the key
+        unscored = data["priorities_all"]["balanced"][-1]
+        assert unscored["quality_index"] is None
+        assert unscored["quality_source"] is None
+        assert unscored["quality_effort"] is None
+        try:
+            _get(f"http://127.0.0.1:{port}/catalog-unscored.json", timeout=1)
+        except Exception:
+            pass
+        else:
+            raise AssertionError("synthetic preview must not serve a detail catalog")
         assert data["best"].startswith("openrouter/")
         assert (
             _get(f"http://127.0.0.1:{port}/best.txt").strip() == data["best"].encode()
@@ -129,6 +145,8 @@ def test_preview_fetches_companion_json_artifacts_when_live_succeeds(tmp_path):
         "history.json",
         "catalog.json",
         "catalog-nonzdr.json",
+        "catalog-unscored.json",
+        "catalog-unscored-nonzdr.json",
     ):
         assert f"$LIVE_URL/{artifact}" in text, artifact
 
