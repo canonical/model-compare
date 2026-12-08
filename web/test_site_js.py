@@ -236,7 +236,7 @@ def test_site_references_the_external_assets():
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
     assert '<link rel="stylesheet" href="style.css?v=0.8.0-12" />' in html
-    assert '<script src="app.js?v=0.8.0-14" defer></script>' in html
+    assert '<script src="app.js?v=0.8.0-15" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -1020,6 +1020,110 @@ SIMPLE_VIEW_ROW = {
     "session_cost_usd": 1.0,
     "quant_note": None,
 }
+
+
+def test_model_search_keeps_original_ranks_and_movement():
+    out = run_js(
+        """(function () {
+          var rows = Array.from({length: 20}, function (_, i) {
+            return Object.freeze(Object.assign({}, ROW, {
+              model: "m/" + (i === 11 ? "sun-model" : i + 1),
+              name: i === 17 ? "Midnight Sun" : null
+            }));
+          });
+          Object.freeze(rows);
+          data = {
+            priorities: {balanced: rows},
+            generated_at: "2026-12-08T00:00:00Z"
+          };
+          historyData = {snapshots: {"2026-12-01": {tabs: {balanced: [
+            {id: rows[11].model, rank: 16}, {id: rows[17].model, rank: 15}
+          ]}}}};
+          var search = document.getElementById("model-search");
+          var expand = document.getElementById("expand-main");
+          var status = document.getElementById("model-search-status");
+          function type(value) {
+            search.value = value;
+            search.dispatchEvent("input");
+          }
+          render();
+          var firstCount = els.tbody.children.length;
+          type(" SUN ");
+          var matches = els.tbody.children.map(function (tr) {
+            return [tr.children[0].textContent, tr.children[1].textContent,
+                    tr.dataset.model];
+          });
+          var foldedSearch = expand.hidden;
+          var announcement = status.textContent;
+          type("missing");
+          var empty = [els.tbody.children.length, status.textContent];
+          type("  ");
+          var cleared = [els.tbody.children.length, expand.hidden, status.textContent];
+          expand.dispatchEvent("click");
+          type("sun");
+          type("");
+          return {firstCount: firstCount, matches: matches, foldedSearch: foldedSearch,
+                  announcement: announcement,
+                  empty: empty, cleared: cleared,
+                  restoredExpansion: [els.tbody.children.length, expand.textContent]};
+        })()""".replace("ROW", json.dumps(SIMPLE_VIEW_ROW))
+    )
+    assert out == {
+        "firstCount": 10,
+        "matches": [["12", "▴4", "m/sun-model"], ["18", "▾3", "m/18"]],
+        "foldedSearch": True,
+        "announcement": "2 models found.",
+        "empty": [0, "No models match your search."],
+        "cleared": [10, False, ""],
+        "restoredExpansion": [20, "Show fewer"],
+    }
+
+
+def test_model_search_follows_priority_and_provider_view():
+    tabs = """
+    var tabButtons = ["balanced", "price", "quality"].map(function (name) {
+      var btn = stubElement();
+      btn.dataset.priority = name;
+      return btn;
+    });
+    document.querySelectorAll = function (selector) {
+      return selector === "#tabs button[data-priority]" ? tabButtons : [];
+    };
+    """
+    expression = """(function () {
+      function row(id, name) { return Object.assign({}, ROW, {model: id, name: name}); }
+      data = {
+        priorities: {
+          balanced: [row("m/other", "Other"), row("m/b", "Match")],
+          price: [row("m/p", "Match")], quality: [row("m/q", "Match")]
+        },
+        priorities_nonzdr: {quality: [row("m/a", "Match")]}
+      };
+      var search = document.getElementById("model-search");
+      search.value = "match";
+      search.dispatchEvent("input");
+      var ids = [els.tbody.children[0].dataset.model];
+      tabButtons[1].dispatchEvent("click");
+      ids.push(els.tbody.children[0].dataset.model);
+      tabButtons[2].dispatchEvent("click");
+      ids.push(els.tbody.children[0].dataset.model);
+      mode = "all";
+      render();
+      ids.push(els.tbody.children[0].dataset.model);
+      return ids;
+    })()""".replace("ROW", json.dumps(SIMPLE_VIEW_ROW))
+    program = "\n".join(
+        [STUBS_JS.read_text(), tabs, SCRIPT_JS.read_text(),
+         f"console.log(JSON.stringify({expression}));"]
+    )
+    assert _run_program(program, expression) == ["m/b", "m/p", "m/q", "m/a"]
+
+
+def test_model_search_has_a_label_and_live_status():
+    html = SITE_HTML.read_text()
+    assert '<label for="model-search">Search models</label>' in html
+    assert '<input type="search" id="model-search"' in html
+    assert '<span id="model-search-status" role="status">' in html
 
 
 def test_render_row_shapes_follow_view():
@@ -2942,7 +3046,7 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-14" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-15" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index
