@@ -236,7 +236,7 @@ def test_site_references_the_external_assets():
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
     assert '<link rel="stylesheet" href="style.css?v=0.8.0-12" />' in html
-    assert '<script src="app.js?v=0.8.0-14" defer></script>' in html
+    assert '<script src="app.js?v=0.8.0-16" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -357,6 +357,7 @@ def test_cookie_dialog_markup():
     assert re.search(r'<div[^>]*id="cookie-dialog"[^>]*hidden', html)
     assert 'id="cookie-ok"' in html
     assert 'id="cookie-reject"' in html
+    assert "deals are expanded" in html
 
 
 def test_cookie_dialog_a11y_markup():
@@ -2290,6 +2291,75 @@ def test_deals_table_immune_to_view_toggle():
     assert '<th title="Context window in tokens">CTX</th>' in deals
 
 
+@pytest.mark.parametrize(
+    ("cookies", "expected"),
+    [
+        ({"model-compare-view": "expert", "model-compare-expanded": "10"},
+         ["Show fewer", "Show more", 12, 5]),
+        ({"model-compare-view": "simple", "model-compare-expanded": "01"},
+         ["Show more", "Show fewer", 10, 6]),
+        ({"model-compare-expanded": "11"}, ["Show more", "Show more", 10, 5]),
+        ({"model-compare-view": "expert", "model-compare-expanded": "bad"},
+         ["Show more", "Show more", 10, 5]),
+    ],
+)
+def test_table_expansion_restores_independent_states(cookies, expected):
+    data_setup = f"""var row = {json.dumps(SIMPLE_VIEW_ROW)};
+    data = {{priorities: {{balanced: Array(12).fill(row)}},
+            schedules: Array(6).fill({{model: "m/x", input_per_1m: 1,
+                                     output_per_1m: 2}})}};
+    render();
+    console.log(JSON.stringify([
+      document.getElementById("expand-main").textContent,
+      document.getElementById("expand-deals").textContent,
+      els.tbody.children.length,
+      document.getElementById("deals-tbody").children.length
+    ]));"""
+    setup = "\n".join(f"document.cookie = '{k}={v}';" for k, v in cookies.items())
+    program = "\n".join([STUBS_JS.read_text(), setup, SCRIPT_JS.read_text(), data_setup])
+    assert _run_program(program, data_setup) == expected
+
+
+@pytest.mark.parametrize("decision", ["accept", "reject", "escape"])
+def test_table_expansion_cookie_is_consent_first(decision):
+    out = run_js(
+        """(function (decision) {
+          window.location.href = "https://canonical.github.io/model-compare/index.html";
+          window.isSecureContext = true;
+          var dialog = document.getElementById("cookie-dialog");
+          dialog.hidden = true;
+          var main = document.getElementById("expand-main");
+          var deals = document.getElementById("expand-deals");
+          main.dispatchEvent("click");
+          var before = [dialog.hidden, document.cookie];
+          if (decision === "escape") {
+            dialog.dispatchEvent("keydown", {key: "Escape"});
+          } else {
+            document.getElementById(decision === "accept" ? "cookie-ok" : "cookie-reject")
+              .dispatchEvent("click");
+          }
+          var after = readCookie("model-compare-expanded");
+          deals.dispatchEvent("click");
+          main.dispatchEvent("click");
+          return {before: before, after: after, hidden: dialog.hidden,
+                  flags: [mainExpanded, dealsExpanded],
+                  writes: document.__cookieWrites};
+        })(DECISION)""".replace("DECISION", json.dumps(decision))
+    )
+    assert out["before"] == [False, ""]
+    assert out["hidden"] is True
+    assert out["flags"] == [False, True]
+    if decision == "accept":
+        assert out["after"] == "10"
+        assert out["writes"][-1] == (
+            "model-compare-expanded=01; max-age=31536000; "
+            "SameSite=Lax; path=/model-compare/; Secure"
+        )
+    else:
+        assert out["after"] is None
+        assert not out["writes"]
+
+
 def test_view_cookie_round_trip():
     # writeViewCookie/clearViewCookie must agree on the cookie's
     # attributes (a write/delete disagreement silently breaks deletion
@@ -2942,7 +3012,7 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-14" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-16" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index

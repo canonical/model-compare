@@ -29,13 +29,13 @@
       // 8-column summary). Persisted via the consent-first preference
       // cookie below.
       var view = "expert";
-      // Consent-first: the two preference cookies (layout and retention
-      // view) are only written after the user accepts in the dialog. Reject
-      // keeps both choices for this page load but stores nothing, and it
+      // Preference cookies are only written after the user accepts in the
+      // dialog. Reject keeps choices for this page load, and it
       // suppresses re-asking only until the next page load. Nothing else is
       // ever stored.
       var COOKIE_NAME = "model-compare-view";
       var COOKIE_NAME_MODE = "model-compare-mode";
+      var COOKIE_NAME_EXPANDED = "model-compare-expanded";
       var consentRejected = false;
       // Retention view: "zdr" (default) or "all". The All-providers rows ship
       // in data.json; its catalog detail is fetched lazily on first use.
@@ -100,6 +100,24 @@
           mode +
           "; max-age=31536000" +
           cookieAttrs();
+      }
+
+      function writeExpandedCookie() {
+        document.cookie =
+          COOKIE_NAME_EXPANDED +
+          "=" +
+          (mainExpanded ? "1" : "0") +
+          (dealsExpanded ? "1" : "0") +
+          "; max-age=31536000" +
+          cookieAttrs();
+      }
+
+      function rememberExpansion() {
+        if (consentGranted()) {
+          writeExpandedCookie();
+        } else if (shouldAskForConsent()) {
+          openConsentDialog();
+        }
       }
 
       // The dialog asks only when no consent decision is stored: no view
@@ -1531,6 +1549,7 @@
         var expandMain = document.getElementById("expand-main");
         expandMain.hidden = rows.length <= DEFAULT_MAIN_ROWS;
         expandMain.textContent = mainExpanded ? "Show fewer" : "Show more";
+        expandMain.setAttribute("aria-expanded", String(mainExpanded));
         els.tbody.textContent = "";
         if (data && rows.length === 0) {
           els.tbody.appendChild(detailNoteRow("No models for this view."));
@@ -1862,6 +1881,7 @@
         });
         button.hidden = deals.length <= DEFAULT_DEAL_ROWS;
         button.textContent = dealsExpanded ? "Show fewer" : "Show more";
+        button.setAttribute("aria-expanded", String(dealsExpanded));
         // Tooltip only when actually clipped (the inner span is what
         // clips); length fallback when the layout metrics are unavailable
         // (spec section 5.5).
@@ -1981,6 +2001,11 @@
         if (consentGranted() && readCookie(COOKIE_NAME_MODE) === "all") {
           mode = "all";
         }
+        var storedExpanded = consentGranted() && readCookie(COOKIE_NAME_EXPANDED);
+        if (storedExpanded && /^[01]{2}$/.test(storedExpanded)) {
+          mainExpanded = storedExpanded[0] === "1";
+          dealsExpanded = storedExpanded[1] === "1";
+        }
         applyView();
         applyMode();
         applyQuality();
@@ -2025,6 +2050,7 @@
               writeModeCookie();
               pendingMode = null;
             }
+            if (mainExpanded || dealsExpanded) writeExpandedCookie();
             consentRejected = false;
             closeConsentDialog();
           });
@@ -2054,12 +2080,14 @@
           .addEventListener("click", function () {
             mainExpanded = !mainExpanded;
             if (data) render();
+            rememberExpansion();
           });
         document
           .getElementById("expand-deals")
           .addEventListener("click", function () {
             dealsExpanded = !dealsExpanded;
             renderDeals();
+            rememberExpansion();
           });
 
         fetch("data.json", { cache: "no-cache" })

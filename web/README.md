@@ -82,7 +82,7 @@ The `litellm-compat` workflow runs this suite on the Python version configured i
 ## Frontend notes
 
 - **Theming and navigation:** palettes are defined as CSS variables at the top of `web/site/style.css` (`--canvas: #181a1b` on `html`, `--bg: #131516` on `body` in dark mode; unified `#f6f3ec` in light mode). All four HTML files share one header and `.sitenav` tab bar, enforced by `test_all_pages_share_one_tab_bar` in `web/test_publish.py`.
-- **Preference cookies:** after explicit consent the site stores the layout choice in `model-compare-view=simple|expert` and the retention view in `model-compare-mode=zdr|all` (1-year `max-age`, scoped to the page's directory path). Rejecting or pressing `Escape` keeps the current page-load choices without writing a cookie, and the dialog is not reopened until the next page load; pressing OK stores the current view and any pending mode.
+- After explicit consent, the site remembers the layout in `model-compare-view`, the retention view in `model-compare-mode`, and both table expansion states in `model-compare-expanded`. The cookies last one year and are scoped to the page's directory. Reject and Escape keep choices for the current page load and dismiss the prompt until the next load.
 - **Schema and history contracts:** catalog, `data.json`, `history.json`, and LiteLLM invariants are documented in [DESIGN.md](../DESIGN.md).
 
 ## The ZDR / all-providers toggle
