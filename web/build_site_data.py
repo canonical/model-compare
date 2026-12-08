@@ -961,6 +961,16 @@ def validate_catalog(document) -> None:
         raise ValueError(
             f"catalog generated_at is not ISO-8601: {generated_at!r}"
         ) from None
+    if "data_as_of" in document:
+        data_as_of = document["data_as_of"]
+        try:
+            stamp = datetime.fromisoformat(data_as_of)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"catalog data_as_of is not ISO-8601: {data_as_of!r}"
+            ) from None
+        if stamp.tzinfo is None:
+            raise ValueError("catalog data_as_of must include a timezone")
     parameters = document["parameters"]
     if not isinstance(parameters, dict) or "zdr_required" not in parameters:
         raise ValueError("catalog parameters must set zdr_required")
