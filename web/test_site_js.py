@@ -1054,6 +1054,7 @@ def test_model_search_keeps_original_ranks_and_movement():
                     tr.dataset.model];
           });
           var foldedSearch = expand.hidden;
+          var announcement = status.textContent;
           type("missing");
           var empty = [els.tbody.children.length, status.textContent];
           type("  ");
@@ -1062,6 +1063,7 @@ def test_model_search_keeps_original_ranks_and_movement():
           type("sun");
           type("");
           return {firstCount: firstCount, matches: matches, foldedSearch: foldedSearch,
+                  announcement: announcement,
                   empty: empty, cleared: cleared,
                   restoredExpansion: [els.tbody.children.length, expand.textContent]};
         })()""".replace("ROW", json.dumps(SIMPLE_VIEW_ROW))
@@ -1070,6 +1072,7 @@ def test_model_search_keeps_original_ranks_and_movement():
         "firstCount": 10,
         "matches": [["12", "▴4", "m/sun-model"], ["18", "▾3", "m/18"]],
         "foldedSearch": True,
+        "announcement": "2 models found.",
         "empty": [0, "No models match your search."],
         "cleared": [10, False, ""],
         "restoredExpansion": [20, "Show fewer"],

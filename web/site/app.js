@@ -1552,8 +1552,10 @@
         expandMain.textContent = mainExpanded ? "Show fewer" : "Show more";
         var searchStatus = document.getElementById("model-search-status");
         var searchMessage =
-          data && modelQuery && !shown.length
-            ? "No models match your search."
+          data && modelQuery
+            ? shown.length
+              ? shown.length + (shown.length === 1 ? " model found." : " models found.")
+              : "No models match your search."
             : "";
         if (searchStatus.textContent !== searchMessage) {
           searchStatus.textContent = searchMessage;
