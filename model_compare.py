@@ -674,7 +674,7 @@ def _load_cache_entry(name: str, ttl_seconds: float):
         fetched_ts = float(fetched_at)
         if not math.isfinite(fetched_ts) or fetched_ts < 0:
             return None
-        if time.time() - fetched_ts <= ttl_seconds:
+        if 0 <= time.time() - fetched_ts <= ttl_seconds:
             return blob["payload"], fetched_ts
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
@@ -885,7 +885,13 @@ def fetch_model_endpoints(model_id: str, args) -> list[dict]:
         cached, fetched_at = _load_ranking_cache(cache_name, args)
         # An empty list is a real cached answer (the model has no live
         # endpoints); only a missing/corrupt cache entry is None.
-        if isinstance(cached, list) and all(isinstance(ep, dict) for ep in cached):
+        if isinstance(cached, list) and all(
+            isinstance(ep, dict)
+            and "tag" in ep
+            and "status" in ep
+            and isinstance(ep.get("pricing"), dict)
+            for ep in cached
+        ):
             _record_ranking_fetch(args, cache_name, fetched_at)
             return cached
     encoded_id = "/".join(
@@ -9091,6 +9097,7 @@ def run(args, models, or_cached) -> int:
 
     filtered = []
     reasoning_by_id = build_reasoning_metadata(models, frontend_models)
+    ranking_fetches = getattr(args, "ranking_fetches", None)
     candidates, dropped = build_candidates(
         models,
         args,
@@ -9101,6 +9108,14 @@ def run(args, models, or_cached) -> int:
         zdr_sr_ids=zdr_sr_ids,
         reasoning_by_id=reasoning_by_id,
     )
+    if ranking_fetches and FRONTEND_REASONING_CACHE in ranking_fetches:
+        raw_reasoning = build_reasoning_metadata(models, [])
+        ranking_ids = {cand["id"] for cand in candidates}
+        ranking_ids.update(
+            entry["id"] for entry in filtered if "reasoning effort" in entry["reasons"]
+        )
+        if all(raw_reasoning.get(mid) == reasoning_by_id.get(mid) for mid in ranking_ids):
+            ranking_fetches.pop(FRONTEND_REASONING_CACHE)
     # The provider-aware stage: every surviving candidate is repriced at its
     # baseline endpoint (or dropped fail-closed) before any scoring runs.
     candidates, extra_dropped = apply_endpoint_pricing(
@@ -9156,9 +9171,15 @@ def run(args, models, or_cached) -> int:
         catalog_depths=catalog_depths,
         requested_effort=args.reasoning_effort,
     )
-    ranking_fetches = getattr(args, "ranking_fetches", None)
-    if ranking_fetches is not None and "openrouter" not in quality_source_by_id.values():
-        ranking_fetches.pop(FRONTEND_AA_CACHE, None)
+    if ranking_fetches is not None:
+        used_quality_sources = set(quality_source_by_id.values())
+        for source, cache_name in (
+            ("openrouter", FRONTEND_AA_CACHE),
+            ("aa", AA_ENTRIES_CACHE),
+            ("catalog", QUALITY_CATALOG_CACHE),
+        ):
+            if source not in used_quality_sources:
+                ranking_fetches.pop(cache_name, None)
     if getattr(args, "only_unscored", False):
         candidates = [cand for cand in candidates if cand["id"] not in quality_by_id]
         # The scored records belong to the excluded pool; keeping them would

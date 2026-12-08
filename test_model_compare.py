@@ -15488,6 +15488,8 @@ def _offline_catalog_doc(
         ("mixed", [], 500),
         ("cached", [], 700),
         ("missing", [], 0),
+        ("invalid endpoint", [], 0),
+        ("future", [], 0),
         ("cached", ["--no-cache"], 0),
     ],
 )
@@ -15509,6 +15511,18 @@ def test_catalog_data_as_of_tracks_only_ranking_fetches(
     )
     mc.save_cache("session-cost-v3", {"old": 1}, fetched_at=fetched_now - 2000)
     mc.save_cache(
+        mc.QUALITY_CATALOG_CACHE,
+        {"schema_version": mc.CATALOG_QUALITY_SCHEMA_VERSION,
+         "by_id": {"acme/unrelated": {"index": 60}},
+         "depths_by_id": {}, "schedules_by_id": {}},
+        fetched_at=fetched_now - 2100,
+    )
+    mc.save_cache(
+        mc.FRONTEND_REASONING_CACHE,
+        [{"slug": "acme/unrelated", "supports_reasoning": False}],
+        fetched_at=fetched_now - 2200,
+    )
+    mc.save_cache(
         mc.endpoint_cache_name("acme/unrelated"), endpoints, fetched_at=fetched_now - 3000
     )
     if cache_state in ("mixed", "cached"):
@@ -15520,6 +15534,10 @@ def test_catalog_data_as_of_tracks_only_ranking_fetches(
         Path(mc.cache_path(mc.OPENROUTER_MODELS_CACHE)).write_text(
             json.dumps({"payload": models})
         )
+    if cache_state == "invalid endpoint":
+        mc.save_cache(mc.endpoint_cache_name(ids[0]), [{}], fetched_at=fetched_now - 3500)
+    if cache_state == "future":
+        mc.save_cache(mc.OPENROUTER_MODELS_CACHE, models, fetched_at=fetched_now + 300)
 
     requests = []
 
@@ -15544,10 +15562,10 @@ def test_catalog_data_as_of_tracks_only_ranking_fetches(
     ).isoformat()
     assert doc["generated_at"] > doc["data_as_of"]
     assert (mc.OPENROUTER_MODELS_URL in requests) == (
-        cache_state in ("fresh", "missing") or bool(flags)
+        cache_state not in ("mixed", "cached") or bool(flags)
     )
     assert sum(url.endswith("/endpoints") for url in requests) == (
-        2 if flags else {"fresh": 2, "mixed": 1, "cached": 0, "missing": 2}[cache_state]
+        2 if flags else {"mixed": 1, "cached": 0}.get(cache_state, 2)
     )
 
 
