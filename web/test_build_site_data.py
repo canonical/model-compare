@@ -608,6 +608,18 @@ def test_validate_catalog_happy_path():
     bsd.validate_catalog(make_catalog())  # must not raise
 
 
+@pytest.mark.parametrize("bad", [None, 42, "yesterday", "2026-09-02T08:00:00"])
+def test_validate_catalog_rejects_bad_data_as_of(bad):
+    with pytest.raises(ValueError, match="data_as_of"):
+        bsd.validate_catalog({**make_catalog(), "data_as_of": bad})
+
+
+def test_validate_catalog_accepts_data_as_of():
+    bsd.validate_catalog(
+        {**make_catalog(), "data_as_of": "2026-09-02T08:00:00+00:00"}
+    )
+
+
 def test_validate_catalog_accepts_new_optional_fields():
     bsd.validate_catalog(make_catalog_with_new_fields())
 

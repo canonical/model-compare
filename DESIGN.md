@@ -671,7 +671,7 @@ change, `quality_effort: null` already meant "unknown" in v6, and the existing
 readers (including the deployed plugin) accept the combination. A bump would
 break the plugin's v6 reader for no shape change.
 
-Top level: `schema_version`, `tool`, `generated_at`, `parameters` (all knobs,
+Top level: `schema_version`, `tool`, `generated_at`, `data_as_of`, `parameters` (all knobs,
 including the requested `reasoning_effort`, `allow_safety_retention` — the
 mode the run applied, one of `none`/`google`/`all`, inert under `--no-zdr` —
 the quality/free/non-chat filters (`require_quality`, `allow_unscored`,
@@ -691,6 +691,13 @@ failures surface as pool drops, never as source state, `session_cost`
 `dropped`), `models`, `rankings`, `schedules`, `filtered`, plus an optional
 `session_cost` block (present only when the per-task-cost fetch succeeded —
 consumers branch on key presence, never on a null shape).
+
+`generated_at` is the catalog assembly time. The additive `data_as_of`
+timestamp is the oldest HTTP fetch time among the inputs used for ranking.
+Cache hits retain their original fetch time. Under `--no-cache` the time
+comes from requests made during the current run. Display-only inputs such
+as session-cost medians, frontend discounts, and stale endpoint annotations
+are excluded. Source-specific benchmark dates are recorded separately.
 
 `session_cost` is the per-task cost dimension (OpenRouter's `session-cost`
 dataset; a third-party median USD cost of real sessions through the pinned

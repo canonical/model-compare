@@ -93,6 +93,9 @@ RANK  MODEL               DEPTH  QUAL  $IN/M  $OUT/M  DISC  PREC  TIER   CTX    
 | `--no-cache` / `--cache-ttl S` | `21600` (`6h`) | Bypass or adjust the local HTTP response cache |
 | `--version` | off | Print version and exit |
 
+`--catalog` reports when the document was assembled in `generated_at`.
+`data_as_of` reports the oldest fetch used for ranking, including responses
+reused from the local cache.
 
 ## How rankings work
 

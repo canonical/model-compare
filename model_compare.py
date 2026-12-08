@@ -82,6 +82,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+OPENROUTER_MODELS_CACHE = "openrouter-models"
 OPENROUTER_DISCOUNTS_URL = (
     "https://openrouter.ai/api/frontend/v1/models/find?output_modalities=text"
 )
@@ -654,6 +655,11 @@ def cache_path(name: str):
 
 
 def load_cache(name: str, ttl_seconds: float):
+    entry = _load_cache_entry(name, ttl_seconds)
+    return entry[0] if entry is not None else None
+
+
+def _load_cache_entry(name: str, ttl_seconds: float):
     path = cache_path(name)
     if not path:
         return None
@@ -666,16 +672,28 @@ def load_cache(name: str, ttl_seconds: float):
         if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)):
             return None
         fetched_ts = float(fetched_at)
-        if not math.isfinite(fetched_ts):
+        if not math.isfinite(fetched_ts) or fetched_ts < 0:
             return None
         if time.time() - fetched_ts <= ttl_seconds:
-            return blob["payload"]
+            return blob["payload"], fetched_ts
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
     return None
 
 
-def save_cache(name: str, payload) -> None:
+def _load_ranking_cache(name, args):
+    if getattr(args, "ranking_fetches", None) is None:
+        return load_cache(name, args.cache_ttl), None
+    return _load_cache_entry(name, args.cache_ttl) or (None, None)
+
+
+def _record_ranking_fetch(args, name, fetched_at):
+    fetches = getattr(args, "ranking_fetches", None)
+    if fetches is not None and fetched_at is not None:
+        fetches[name] = fetched_at
+
+
+def save_cache(name: str, payload, *, fetched_at=None) -> None:
     path = cache_path(name)
     if not path:
         return
@@ -691,7 +709,10 @@ def save_cache(name: str, payload) -> None:
         )
         with os.fdopen(fd, "w") as fh:
             json.dump(
-                {"fetched_at": time.time(), "payload": payload},
+                {
+                    "fetched_at": time.time() if fetched_at is None else fetched_at,
+                    "payload": payload,
+                },
                 fh,
                 allow_nan=False,
             )
@@ -861,10 +882,11 @@ def fetch_model_endpoints(model_id: str, args) -> list[dict]:
         raise ValueError(f"invalid model id: {model_id!r}")
     cache_name = endpoint_cache_name(model_id)
     if not args.no_cache:
-        cached = load_cache(cache_name, args.cache_ttl)
+        cached, fetched_at = _load_ranking_cache(cache_name, args)
         # An empty list is a real cached answer (the model has no live
         # endpoints); only a missing/corrupt cache entry is None.
         if isinstance(cached, list) and all(isinstance(ep, dict) for ep in cached):
+            _record_ranking_fetch(args, cache_name, fetched_at)
             return cached
     encoded_id = "/".join(
         urllib.parse.quote(segment, safe=":") for segment in model_id.split("/")
@@ -872,8 +894,10 @@ def fetch_model_endpoints(model_id: str, args) -> list[dict]:
     payload = fetch_json(
         OPENROUTER_ENDPOINTS_URL.format(id=encoded_id), timeout=30, retries=3
     )
+    fetched_at = time.time()
     endpoints = parse_endpoints(payload)
-    save_cache(cache_name, endpoints)
+    _record_ranking_fetch(args, cache_name, fetched_at)
+    save_cache(cache_name, endpoints, fetched_at=fetched_at)
     return endpoints
 
 
@@ -2109,9 +2133,9 @@ def apply_endpoint_pricing(
         futures = {}
         for cand in candidates:
             # Duplicate ids fetch once and share the result.
-            futures.setdefault(
-                cand["id"], pool.submit(fetch_model_endpoints, cand["id"], args)
-            )
+            model_id = cand["id"]
+            if model_id not in futures:
+                futures[model_id] = pool.submit(fetch_model_endpoints, model_id, args)
         for cand_id, future in futures.items():
             try:
                 endpoints_by_id[cand_id] = future.result()
@@ -2927,7 +2951,7 @@ def fetch_quality_catalog(args) -> dict | None:
     then shows None rather than a wrong date).
     """
     if not args.no_cache:
-        cached = load_cache(QUALITY_CATALOG_CACHE, args.cache_ttl)
+        cached, fetched_at = _load_ranking_cache(QUALITY_CATALOG_CACHE, args)
         if (
             isinstance(cached, dict)
             and isinstance(cached.get("by_id"), dict)
@@ -2935,14 +2959,19 @@ def fetch_quality_catalog(args) -> dict | None:
             and isinstance(cached.get("schedules_by_id"), dict)
             and cached.get("schema_version") == CATALOG_QUALITY_SCHEMA_VERSION
         ):
+            if cached["by_id"] or cached["depths_by_id"]:
+                _record_ranking_fetch(args, QUALITY_CATALOG_CACHE, fetched_at)
             return cached
     try:
         doc = fetch_json(QUALITY_CATALOG_URL, timeout=30, retries=3)
     except Exception as exc:
         warn(f"published catalog request failed ({exc})")
         return None
+    fetched_at = time.time()
     by_id, depths_by_id = _parse_catalog_v6(doc)
     schedules_by_id = _catalog_schedule_entries(doc)
+    if by_id or depths_by_id:
+        _record_ranking_fetch(args, QUALITY_CATALOG_CACHE, fetched_at)
     generated_at = doc.get("generated_at") if isinstance(doc, dict) else None
     if not isinstance(generated_at, str):
         generated_at = None
@@ -2978,7 +3007,7 @@ def fetch_quality_catalog(args) -> dict | None:
     ):
         if not args.no_cache:
             result["schema_version"] = CATALOG_QUALITY_SCHEMA_VERSION
-            save_cache(QUALITY_CATALOG_CACHE, result)
+            save_cache(QUALITY_CATALOG_CACHE, result, fetched_at=fetched_at)
     return result
 
 
@@ -2989,14 +3018,16 @@ def fetch_quality_catalog(args) -> dict | None:
 
 def fetch_openrouter_models(args):
     if not args.no_cache:
-        cached = load_cache("openrouter-models", args.cache_ttl)
+        cached, fetched_at = _load_ranking_cache(OPENROUTER_MODELS_CACHE, args)
         if (
             isinstance(cached, list)
             and cached
             and all(isinstance(entry, dict) for entry in cached)
         ):
+            _record_ranking_fetch(args, OPENROUTER_MODELS_CACHE, fetched_at)
             return cached, True
     payload = fetch_json(OPENROUTER_MODELS_URL, timeout=30)
+    fetched_at = time.time()
     raw_models = payload.get("data") if isinstance(payload, dict) else None
     models = (
         [entry for entry in raw_models if isinstance(entry, dict)]
@@ -3005,7 +3036,8 @@ def fetch_openrouter_models(args):
     )
     if not models:
         raise RuntimeError("OpenRouter API returned no models")
-    save_cache("openrouter-models", models)
+    _record_ranking_fetch(args, OPENROUTER_MODELS_CACHE, fetched_at)
+    save_cache(OPENROUTER_MODELS_CACHE, models, fetched_at=fetched_at)
     return models, False
 
 
@@ -3369,7 +3401,7 @@ def fetch_openrouter_frontend(args):
         ):
             discounts = {k: _parse_discount(v) for k, v in cached.items()}
             cache_hits.add("discounts")
-        cached = load_cache(FRONTEND_AA_CACHE, args.cache_ttl)
+        cached, fetched_at = _load_ranking_cache(FRONTEND_AA_CACHE, args)
         if (
             isinstance(cached, dict)
             and cached
@@ -3381,19 +3413,22 @@ def fetch_openrouter_frontend(args):
             aa_by_id = cached
             aa_from_cache = True
             cache_hits.add("aa")
-        cached = load_cache(FRONTEND_REASONING_CACHE, args.cache_ttl)
+            _record_ranking_fetch(args, FRONTEND_AA_CACHE, fetched_at)
+        cached, fetched_at = _load_ranking_cache(FRONTEND_REASONING_CACHE, args)
         if (
             isinstance(cached, list)
             and cached
             and all(isinstance(entry, dict) for entry in cached)
         ):
             frontend_models = cached
-        cached = load_cache(FRONTEND_ENDPOINT_POLICY_CACHE, args.cache_ttl)
+            _record_ranking_fetch(args, FRONTEND_REASONING_CACHE, fetched_at)
+        cached, fetched_at = _load_ranking_cache(FRONTEND_ENDPOINT_POLICY_CACHE, args)
         if isinstance(cached, list) and cached:
             parsed_policy = _endpoint_policy_from_cache_rows(cached)
             if parsed_policy:
                 endpoint_policy = parsed_policy
                 cache_hits.add("endpoint_policy")
+                _record_ranking_fetch(args, FRONTEND_ENDPOINT_POLICY_CACHE, fetched_at)
 
     if (
         not discounts
@@ -3417,6 +3452,7 @@ def fetch_openrouter_frontend(args):
                     "(BYOK, moderation, deranked and training gates are off)"
                 )
         else:
+            fetched_at = time.time()
             data = payload.get("data") if isinstance(payload, dict) else None
             raw_entries = data.get("models") if isinstance(data, dict) else None
             entries = raw_entries if isinstance(raw_entries, list) else []
@@ -3457,7 +3493,8 @@ def fetch_openrouter_frontend(args):
             if not aa_from_cache:
                 if fresh_aa:
                     aa_by_id = fresh_aa
-                    save_cache(FRONTEND_AA_CACHE, aa_by_id)
+                    _record_ranking_fetch(args, FRONTEND_AA_CACHE, fetched_at)
+                    save_cache(FRONTEND_AA_CACHE, aa_by_id, fetched_at=fetched_at)
                 else:
                     warn(
                         "no AA benchmark entries found; treating OpenRouter "
@@ -3466,13 +3503,18 @@ def fetch_openrouter_frontend(args):
             fresh_reasoning = _frontend_reasoning_entries(entries)
             if fresh_reasoning:
                 frontend_models = fresh_reasoning
-                save_cache(FRONTEND_REASONING_CACHE, frontend_models)
+                _record_ranking_fetch(args, FRONTEND_REASONING_CACHE, fetched_at)
+                save_cache(
+                    FRONTEND_REASONING_CACHE, frontend_models, fetched_at=fetched_at
+                )
             fresh_policy = build_endpoint_policy(entries)
             if fresh_policy:
                 endpoint_policy = fresh_policy
+                _record_ranking_fetch(args, FRONTEND_ENDPOINT_POLICY_CACHE, fetched_at)
                 save_cache(
                     FRONTEND_ENDPOINT_POLICY_CACHE,
                     _endpoint_policy_cache_rows(endpoint_policy),
+                    fetched_at=fetched_at,
                 )
                 cache_hits.discard("endpoint_policy")
             elif endpoint_policy is None:
@@ -3505,7 +3547,7 @@ def fetch_openrouter_frontend(args):
         # policy), so none of them may be read. Every element is type-checked
         # before the sets are built: a malformed cache must fall through to
         # the fetch, never crash the run or admit a policy-less pool.
-        cached = load_cache(ZDR_CACHE, args.cache_ttl)
+        cached, fetched_at = _load_ranking_cache(ZDR_CACHE, args)
 
         def _str_list(value):
             return isinstance(value, list) and all(
@@ -3523,6 +3565,8 @@ def fetch_openrouter_frontend(args):
         ):
             cached_policy = _zdr_policy_from_cache_rows(cached["endpoints"])
             if cached_policy:
+                if not args.no_zdr:
+                    _record_ranking_fetch(args, ZDR_CACHE, fetched_at)
                 return FrontendResult(
                     (
                         discounts,
@@ -3553,6 +3597,7 @@ def fetch_openrouter_frontend(args):
             None,
             endpoint_policy,
         )
+    fetched_at = time.time()
     # One entry per ZDR endpoint, keyed by the exact model id (variants
     # such as :free are listed individually). An id is ZDR iff it has at
     # least one ZDR endpoint. The models/find ?zdr=true filter cannot be
@@ -3631,6 +3676,8 @@ def fetch_openrouter_frontend(args):
             None,
             endpoint_policy,
         )
+    if not args.no_zdr:
+        _record_ranking_fetch(args, ZDR_CACHE, fetched_at)
     save_cache(
         ZDR_CACHE,
         {
@@ -3639,6 +3686,7 @@ def fetch_openrouter_frontend(args):
             "sr": sorted(sr_ids),
             "endpoints": _zdr_policy_cache_rows(zdr_policy),
         },
+        fetched_at=fetched_at,
     )
     return FrontendResult(
         (
@@ -4468,7 +4516,7 @@ def fetch_aa_entries(args):
         # fields (id, base, effort, creator, cost_per_task) and must never
         # be read. Only AA API entries are read; build_catalog rejects any
         # other source as unknown.
-        cached = load_cache(AA_ENTRIES_CACHE, args.cache_ttl)
+        cached, fetched_at = _load_ranking_cache(AA_ENTRIES_CACHE, args)
         cached_entries = cached.get("entries") if isinstance(cached, dict) else None
         cached_version = cached.get("version") if isinstance(cached, dict) else None
         valid_version = cached_version is None or (
@@ -4484,6 +4532,7 @@ def fetch_aa_entries(args):
             and all(isinstance(entry, dict) for entry in cached_entries)
             and valid_version
         ):
+            _record_ranking_fetch(args, AA_ENTRIES_CACHE, fetched_at)
             return (
                 cached_entries,
                 cached.get("source"),
@@ -4498,12 +4547,15 @@ def fetch_aa_entries(args):
     except Exception as exc:
         warn(f"AA API request failed ({exc})")
         return [], None, False, None
+    fetched_at = time.time()
     if not entries:
         warn("AA API returned no intelligence scores")
         return [], None, False, None
+    _record_ranking_fetch(args, AA_ENTRIES_CACHE, fetched_at)
     save_cache(
         AA_ENTRIES_CACHE,
         {"entries": entries, "source": "AA API v2", "version": version},
+        fetched_at=fetched_at,
     )
     return entries, "AA API v2", False, version
 
@@ -7874,6 +7926,7 @@ def build_catalog(
     requested_effort="default",
     schedule_entries=None,
     unlabeled_lookup=None,
+    oldest_fetch=None,
 ):
     """Assemble the full-catalog document (see README "Catalog output").
 
@@ -7896,6 +7949,11 @@ def build_catalog(
     always supplies them, direct callers may omit them for the legacy path.
     """
     now = datetime.now(timezone.utc)
+    data_as_of = (
+        datetime.fromtimestamp(min(oldest_fetch, now.timestamp()), timezone.utc)
+        if oldest_fetch is not None
+        else now
+    )
     weights = catalog_weights(candidates, quality_by_id)
     if aa_source is not None and aa_source != "AA API v2":
         # Never publish a document whose AA source we cannot name: the
@@ -8146,6 +8204,7 @@ def build_catalog(
         "schema_version": CATALOG_SCHEMA_VERSION,
         "tool": "model-compare",
         "generated_at": now.isoformat(timespec="seconds"),
+        "data_as_of": data_as_of.isoformat(timespec="seconds"),
         "parameters": {
             "input_share": args.input_share,
             "quality_ref": args.quality_ref,
@@ -8939,6 +8998,10 @@ def main(argv=None) -> int:
         args = parse_args(argv)
     except PagerInterrupted:
         return 130
+    if args.catalog:
+        # Each endpoint worker records a distinct cache key. The catalog
+        # reads the timestamps after the endpoint stage has joined them.
+        args.ranking_fetches = {}
     try:
         models, or_cached = fetch_openrouter_models(args)
     except KeyboardInterrupt:
@@ -9093,6 +9156,9 @@ def run(args, models, or_cached) -> int:
         catalog_depths=catalog_depths,
         requested_effort=args.reasoning_effort,
     )
+    ranking_fetches = getattr(args, "ranking_fetches", None)
+    if ranking_fetches is not None and "openrouter" not in quality_source_by_id.values():
+        ranking_fetches.pop(FRONTEND_AA_CACHE, None)
     if getattr(args, "only_unscored", False):
         candidates = [cand for cand in candidates if cand["id"] not in quality_by_id]
         # The scored records belong to the excluded pool; keeping them would
@@ -9179,6 +9245,7 @@ def run(args, models, or_cached) -> int:
                 requested_effort=args.reasoning_effort,
                 schedule_entries=schedule_entries,
                 unlabeled_lookup=unlabeled_lookup,
+                oldest_fetch=min((ranking_fetches or {}).values(), default=None),
             )
         )
         return 0

@@ -15481,6 +15481,76 @@ def _offline_catalog_doc(
     return json.loads(capsys.readouterr().out)
 
 
+@pytest.mark.parametrize(
+    ("cache_state", "flags", "expected_age"),
+    [
+        ("fresh", [], 0),
+        ("mixed", [], 500),
+        ("cached", [], 700),
+        ("missing", [], 0),
+        ("cached", ["--no-cache"], 0),
+    ],
+)
+def test_catalog_data_as_of_tracks_only_ranking_fetches(
+    monkeypatch, tmp_path, capsys, cache_state, flags, expected_age
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("AA_API_KEY", raising=False)
+    fetched_now = int(datetime.now(timezone.utc).timestamp()) - 30
+    monkeypatch.setattr(mc.time, "time", lambda: fetched_now)
+    ids = ["z-ai/alpha", "z-ai/beta"]
+    models = [make_model(id=model_id) for model_id in ids]
+    endpoint = _endpoint(context_length=2_000_000)
+    endpoint_payload = {"data": {"endpoints": [endpoint]}}
+    endpoints = mc.parse_endpoints(endpoint_payload)
+    mc.save_cache(
+        mc.FRONTEND_DISCOUNTS_CACHE, {ids[0]: 0.2}, fetched_at=fetched_now - 1000
+    )
+    mc.save_cache("session-cost-v3", {"old": 1}, fetched_at=fetched_now - 2000)
+    mc.save_cache(
+        mc.endpoint_cache_name("acme/unrelated"), endpoints, fetched_at=fetched_now - 3000
+    )
+    if cache_state in ("mixed", "cached"):
+        mc.save_cache(mc.OPENROUTER_MODELS_CACHE, models, fetched_at=fetched_now - 200)
+        mc.save_cache(mc.endpoint_cache_name(ids[0]), endpoints, fetched_at=fetched_now - 500)
+    if cache_state == "cached":
+        mc.save_cache(mc.endpoint_cache_name(ids[1]), endpoints, fetched_at=fetched_now - 700)
+    if cache_state == "missing":
+        Path(mc.cache_path(mc.OPENROUTER_MODELS_CACHE)).write_text(
+            json.dumps({"payload": models})
+        )
+
+    requests = []
+
+    def fetch(url, **kwargs):
+        requests.append(url)
+        if url == mc.OPENROUTER_MODELS_URL:
+            return {"data": models}
+        if url == mc.OPENROUTER_DISCOUNTS_URL:
+            return {"data": {"models": []}}
+        if url == mc.QUALITY_CATALOG_URL:
+            return _catalog_doc([])
+        if url in [mc.OPENROUTER_ENDPOINTS_URL.format(id=model_id) for model_id in ids]:
+            return endpoint_payload
+        pytest.fail(f"unexpected request: {url}")
+
+    monkeypatch.setattr(mc, "fetch_json", fetch)
+    assert mc.main(["--catalog", "--allow-unscored", "--no-zdr", *flags]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert len(doc["models"]) == 2
+    assert doc["data_as_of"] == datetime.fromtimestamp(
+        fetched_now - expected_age, timezone.utc
+    ).isoformat()
+    assert doc["generated_at"] > doc["data_as_of"]
+    assert (mc.OPENROUTER_MODELS_URL in requests) == (
+        cache_state in ("fresh", "missing") or bool(flags)
+    )
+    assert sum(url.endswith("/endpoints") for url in requests) == (
+        2 if flags else {"fresh": 2, "mixed": 1, "cached": 0, "missing": 2}[cache_state]
+    )
+
+
 def test_catalog_schema_version_is_6(monkeypatch, capsys):
     models = [make_model(id="z-ai/glm", name="Z.AI: GLM")]
     doc = _offline_catalog_doc(
