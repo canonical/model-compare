@@ -2,9 +2,9 @@
 # Verified against PyPI JSON API; install with `python -m pip install --require-hashes -r requirements-test.txt`.
 
 # pytest-9.0.2-py3-none-any.whl / pytest-9.0.2.tar.gz
-pytest==9.0.2 \
-    --hash=sha256:711ffd45bf766d5264d487b917733b453d917afd2b0ad65223959f59089f875b \
-    --hash=sha256:75186651a92bd89611d1d9fc20f0b4345fd827c41ccd5c299a868a05d70edf11
+pytest==9.2.0 \
+    --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588 \
+    --hash=sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b
 
 # iniconfig-2.1.0-py3-none-any.whl / iniconfig-2.1.0.tar.gz
 iniconfig==2.1.0 \
