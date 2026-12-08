@@ -2299,6 +2299,8 @@ def test_deals_table_immune_to_view_toggle():
         ({"model-compare-view": "simple", "model-compare-expanded": "01"},
          ["Show more", "Show fewer", 10, 6]),
         ({"model-compare-expanded": "11"}, ["Show more", "Show more", 10, 5]),
+        ({"model-compare-view": "invalid", "model-compare-expanded": "11"},
+         ["Show more", "Show more", 10, 5]),
         ({"model-compare-view": "expert", "model-compare-expanded": "bad"},
          ["Show more", "Show more", 10, 5]),
     ],

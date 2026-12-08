@@ -89,9 +89,9 @@
           COOKIE_NAME + "=" + view + "; max-age=31536000" + cookieAttrs();
       }
       function consentGranted() {
-        // Any stored view value means the user accepted; the value itself is
-        // the preference.
-        return readCookie(COOKIE_NAME) !== null;
+        // The layout cookie is the consent marker used by previous releases.
+        var storedView = readCookie(COOKIE_NAME);
+        return storedView === "simple" || storedView === "expert";
       }
       function writeModeCookie() {
         document.cookie =
