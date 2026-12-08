@@ -1,6 +1,10 @@
 {
   "schema_version": 1,
   "overrides": {
+    "openrouter/deepseek/deepseek-v4-pro": {
+      "resolution": "upstream",
+      "reason": "Preserve the generic OpenRouter model pricing and metadata from LiteLLM upstream in the merged map. The model-compare rate card quotes the DeepInfra FP8 Strict-ZDR endpoint, whose rates apply to that specific route."
+    },
     "openrouter/google/gemini-4-hydrogen": {
       "resolution": "fragment",
       "reason": "model-compare prices the cheapest live baseline endpoint (google-ai-studio/flex, $0.75/$3.75 per 1M); LiteLLM upstream carries OpenRouter's advertised list price ($1.50/$7.50). Keep the baseline view: LiteLLM records actual OpenRouter spend from usage.cost, and this map drives estimates."
