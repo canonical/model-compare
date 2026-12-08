@@ -25,6 +25,7 @@
       var dataError = null;
       var catalogError = false;
       var current = "balanced";
+      var modelQuery = "";
       // Table layout: "expert" (default, all 13 columns) or "simple" (the
       // 8-column summary). Persisted via the consent-first preference
       // cookie below.
@@ -1527,12 +1528,38 @@
         applyMode();
         applyQuality();
         var rows = data ? rowsFor(current) : [];
-        var shown = mainExpanded ? rows : rows.slice(0, DEFAULT_MAIN_ROWS);
+        // Assign ranks before filtering so the displayed rank and the
+        // history comparison both refer to the original priority order.
+        var ranked = rows.map(function (row, index) {
+          return { row: row, rank: index + 1 };
+        });
+        var shown = ranked;
+        if (modelQuery) {
+          shown = ranked.filter(function (item) {
+            return [item.row.model, item.row.name].some(function (value) {
+              return (
+                typeof value === "string" &&
+                value.toLowerCase().includes(modelQuery)
+              );
+            });
+          });
+        } else if (!mainExpanded) {
+          shown = ranked.slice(0, DEFAULT_MAIN_ROWS);
+        }
         var expandMain = document.getElementById("expand-main");
-        expandMain.hidden = rows.length <= DEFAULT_MAIN_ROWS;
+        expandMain.hidden =
+          Boolean(modelQuery) || rows.length <= DEFAULT_MAIN_ROWS;
         expandMain.textContent = mainExpanded ? "Show fewer" : "Show more";
+        var searchStatus = document.getElementById("model-search-status");
+        var searchMessage =
+          data && modelQuery && !shown.length
+            ? "No models match your search."
+            : "";
+        if (searchStatus.textContent !== searchMessage) {
+          searchStatus.textContent = searchMessage;
+        }
         els.tbody.textContent = "";
-        if (data && rows.length === 0) {
+        if (data && !modelQuery && rows.length === 0) {
           els.tbody.appendChild(detailNoteRow("No models for this view."));
         }
         var baseline = null;
@@ -1550,7 +1577,9 @@
           baseline =
             historyData.snapshots[d.toISOString().slice(0, 10)] || null;
         }
-        shown.forEach(function (row, i) {
+        shown.forEach(function (item) {
+          var row = item.row;
+          var rank = item.rank;
           var tr = document.createElement("tr");
           var movement = { cls: "", text: "" };
           if (baseline) {
@@ -1559,10 +1588,10 @@
               if (r.id === row.model) prevRank = r.rank;
             });
             if (prevRank === null) movement = { cls: "new", text: "new" };
-            else if (prevRank > i + 1)
-              movement = { cls: "up", text: "▴" + (prevRank - i - 1) };
-            else if (prevRank < i + 1)
-              movement = { cls: "down", text: "▾" + (i + 1 - prevRank) };
+            else if (prevRank > rank)
+              movement = { cls: "up", text: "▴" + (prevRank - rank) };
+            else if (prevRank < rank)
+              movement = { cls: "down", text: "▾" + (rank - prevRank) };
             else movement = { cls: "flat", text: "•" };
           }
           var tier = tierCellData(row);
@@ -1591,7 +1620,7 @@
             simpleQuality = "- · unknown";
           }
           var cells = [
-            String(i + 1),
+            String(rank),
             row.model,
             fmtEffort(depthRow),
             view === "simple" ? simpleQuality : qualityScore,
@@ -1957,6 +1986,13 @@
       }
 
       function init() {
+        document
+          .getElementById("model-search")
+          .addEventListener("input", function () {
+            modelQuery = this.value.trim().toLowerCase();
+            if (data) render();
+          });
+
         Array.prototype.forEach.call(
           document.querySelectorAll("#tabs button[data-priority]"),
           function (btn) {
