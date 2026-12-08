@@ -1037,6 +1037,18 @@ def test_reviewed_deepseek_v4_pro_override_unfreezes_merge_and_keeps_metadata():
     assert "DeepInfra FP8 Strict-ZDR" in detail["override_reason"]
     assert {diff["field"] for diff in detail["differences"]} == set(fragment)
 
+    unknown = "openrouter/acme/unreviewed"
+    upstream_map[unknown] = upstream_entry
+    still_frozen, new_status = bla.build_merge_status(
+        _basic_catalog(), "deadbee", json.dumps({key: fragment, unknown: fragment}).encode(),
+        "ok", json.dumps(upstream_map).encode(), previous, None, overrides,
+    )
+    assert still_frozen == previous
+    assert new_status["report"]["needed"] is True
+    assert {d["key"]: d["resolution"] for d in new_status["collision_details"]} == {
+        key: "upstream", unknown: "blocked",
+    }
+
 
 def test_load_collision_overrides_rejects_unknown_resolution(tmp_path):
     path = tmp_path / "overrides.json"
