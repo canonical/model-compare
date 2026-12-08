@@ -996,6 +996,48 @@ def test_repo_collision_overrides_file_is_valid():
     assert overrides["openrouter/google/gemini-4-hydrogen"]["resolution"] == "fragment"
 
 
+def test_reviewed_deepseek_v4_pro_override_unfreezes_merge_and_keeps_metadata():
+    key = "openrouter/deepseek/deepseek-v4-pro"
+    fragment = {
+        "input_cost_per_token": 1.30e-6,
+        "output_cost_per_token": 2.60e-6,
+        "cache_read_input_token_cost": 0.10e-6,
+    }
+    upstream_entry = {
+        "input_cost_per_token": 0.90e-6,
+        "output_cost_per_token": 1.50e-6,
+        "cache_read_input_token_cost": 0.20e-6,
+        "supports_tool_choice": True,
+        "supports_response_schema": True,
+        "source": "https://openrouter.ai/api/v1/models?output_modalities=all",
+    }
+    upstream_map = json.loads(_upstream_bytes())
+    upstream_map[key] = upstream_entry
+    upstream = json.dumps(upstream_map).encode()
+    previous = _upstream_bytes()
+    raw = json.dumps({key: fragment}).encode()
+    args = (_basic_catalog(), "deadbee", raw, "ok", upstream, previous, None)
+
+    frozen, blocked = bla.build_merge_status(*args)
+    assert frozen == previous
+    assert blocked["merged"]["status"] == "frozen"
+    assert blocked["report"]["needed"] is True
+
+    path = Path(bla.__file__).with_name(bla.OVERRIDES_NAME)
+    overrides = bla.load_collision_overrides(path)
+    merged, status = bla.build_merge_status(*args, overrides)
+    assert json.loads(merged)[key] == upstream_entry
+    assert json.loads(raw)[key] == fragment
+    assert status["merged"]["status"] == "ok"
+    assert status["report"]["needed"] is False
+    (detail,) = status["collision_details"]
+    assert detail["key"] == key
+    assert detail["resolution"] == "upstream"
+    assert detail["overridden"] is True
+    assert "DeepInfra FP8 Strict-ZDR" in detail["override_reason"]
+    assert {diff["field"] for diff in detail["differences"]} == set(fragment)
+
+
 def test_load_collision_overrides_rejects_unknown_resolution(tmp_path):
     path = tmp_path / "overrides.json"
     path.write_text(
