@@ -236,7 +236,7 @@ def test_site_references_the_external_assets():
     # code (the hand-marked JSON highlighting is markup, not script).
     html = SITE_HTML.read_text()
     assert '<link rel="stylesheet" href="style.css?v=0.8.0-12" />' in html
-    assert '<script src="app.js?v=0.8.0-16" defer></script>' in html
+    assert '<script src="app.js?v=0.8.0-17" defer></script>' in html
     assert "style-src 'self'" in html
     assert "script-src 'self'" in html
     assert "unsafe-inline" not in html
@@ -2362,6 +2362,62 @@ def test_table_expansion_cookie_is_consent_first(decision):
         assert not out["writes"]
 
 
+@pytest.mark.parametrize("control", ["layout", "retention"])
+@pytest.mark.parametrize("decision", ["accept", "reject", "escape"])
+def test_fresh_consent_does_not_restore_stale_table_expansion(control, decision):
+    # The expansion cookie outlived the layout cookie. Seed the jar before
+    # startup so the first render (and the reload below) follow the real path.
+    scripts = [STUBS_JS.read_text(), SCRIPT_JS.read_text()]
+    seed = 'document.cookie = "model-compare-expanded=11";'
+    driver = r"""(function (control, decision) {
+      var dialog = document.getElementById("cookie-dialog");
+      dialog.hidden = true;
+      if (control === "layout") {
+        document.getElementById("view-simple").dispatchEvent("click");
+      } else {
+        data = {priorities_nonzdr: {balanced: [null]}};
+        var toggle = document.getElementById("mode-all-input");
+        toggle.checked = true;
+        // The data only enables the real retention toggle; no row is rendered.
+        render = function () {};
+        toggle.dispatchEvent("change");
+      }
+      var before = [dialog.hidden, mainExpanded, dealsExpanded];
+      if (decision === "escape") {
+        dialog.dispatchEvent("keydown", {key: "Escape"});
+      } else {
+        document.getElementById(decision === "accept" ? "cookie-ok" : "cookie-reject")
+          .dispatchEvent("click");
+      }
+      return {before: before, hidden: dialog.hidden,
+              header: document.cookie, writes: document.__cookieWrites.slice(1)};
+    })"""
+    invocation = f"{driver}({json.dumps(control)}, {json.dumps(decision)})"
+    out = _run_program(
+        "\n".join([scripts[0], seed, scripts[1],
+                   f"console.log(JSON.stringify({invocation}));"]),
+        invocation,
+    )
+    assert out["before"] == [False, False, False]
+    assert out["hidden"] is True
+    if decision == "accept":
+        assert "model-compare-expanded=00" in out["header"]
+        assert any(write.startswith("model-compare-view=") for write in out["writes"])
+    else:
+        assert out["header"] == "model-compare-expanded=11"
+        assert out["writes"] == []
+
+    reload_setup = "\n".join(
+        f"document.cookie = {json.dumps(cookie)};"
+        for cookie in out["header"].split("; ")
+    )
+    assert _run_program(
+        "\n".join([scripts[0], reload_setup, scripts[1],
+                   "console.log(JSON.stringify([mainExpanded, dealsExpanded]));"]),
+        "expansion after reload",
+    ) == [False, False]
+
+
 def test_view_cookie_round_trip():
     # writeViewCookie/clearViewCookie must agree on the cookie's
     # attributes (a write/delete disagreement silently breaks deletion
@@ -3014,7 +3070,7 @@ def test_every_page_has_the_tight_csp():
 
 def test_pages_load_only_the_scripts_they_need():
     index = (SITE_DIR / "index.html").read_text()
-    assert '<script src="app.js?v=0.8.0-16" defer></script>' in index
+    assert '<script src="app.js?v=0.8.0-17" defer></script>' in index
     assert "copy.js" not in index
     assert "Weekly highlights" in index
     assert "<h3>News from OpenRouter</h3>" in index

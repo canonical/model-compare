@@ -2050,7 +2050,11 @@
               writeModeCookie();
               pendingMode = null;
             }
-            if (mainExpanded || dealsExpanded) writeExpandedCookie();
+            // Fresh consent must not revive an expansion cookie that outlived
+            // the layout cookie. Save the current state even when collapsed.
+            if (mainExpanded || dealsExpanded || readCookie(COOKIE_NAME_EXPANDED) !== null) {
+              writeExpandedCookie();
+            }
             consentRejected = false;
             closeConsentDialog();
           });
